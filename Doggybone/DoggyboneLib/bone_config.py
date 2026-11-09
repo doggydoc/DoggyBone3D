@@ -67,7 +67,8 @@ class BoneConfig:
 
     def signed_rotation(self, value, description):
         """Magnitude + description of the rotation measurement -> signed value (+ = positive direction)."""
-        return value if (description or "").startswith(self.rotation_positive_prefix) else -value
+        magnitude = abs(float(value))           # measurements may already give the sign (Antetorsion +/-)
+        return magnitude if (description or "").startswith(self.rotation_positive_prefix) else -magnitude
 
     @property
     def opposite_end(self):

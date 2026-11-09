@@ -670,12 +670,14 @@ class AntetorsionMeasurement(BaseMeasurement):
         t = np.cross(vector_distal_femur_proj, vector_femur_neck_proj)
         q = np.dot(t,normal)
         
+        # signed: + antetorsion (the head end of the neck axis turned cranially), - retrotorsion (caudally)
         if self.side.lower() == "right":
-            return a, "Retrotorsion" if q > 0 else "Antetorsion"
+            ante = q <= 0
         elif self.side.lower() == "left":
-            return a, "Antetorsion" if q > 0 else "Retrotorsion"
+            ante = q > 0
         else:
             raise ValueError(f"Unknown side {self.side}")
+        return (a, "Antetorsion") if ante else (-a, "Retrotorsion")
         
 
 class TibialMetatarsalAngleMeasurement(BaseMeasurement):
