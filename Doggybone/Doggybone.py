@@ -97,6 +97,7 @@ importlib.reload(importlib.import_module('DoggyboneUI.ui_limb_bar'))
 importlib.reload(importlib.import_module('DoggyboneUI.ui_combined'))
 importlib.reload(importlib.import_module('DoggyboneUI.ui_report'))
 importlib.reload(importlib.import_module('DoggyboneUI.ui_sulcus'))
+importlib.reload(importlib.import_module('DoggyboneUI.ui_trochlea'))
 importlib.reload(importlib.import_module('DoggyboneUI.ui_centering'))
 importlib.reload(importlib.import_module('DoggyboneUI.ui_condyle_circles'))
 importlib.reload(importlib.import_module('DoggyboneUI.ui_saw'))
@@ -115,6 +116,7 @@ from DoggyboneUI.ui_condyle_circles import CondyleCirclesMixin
 from DoggyboneUI.ui_combined import CombinedCorrectionMixin
 from DoggyboneUI.ui_report import ReportMixin
 from DoggyboneUI.ui_sulcus import SulcusPinMixin
+from DoggyboneUI.ui_trochlea import TrochleaGuideMixin
 
 #
 # Doggybone
@@ -162,7 +164,7 @@ MIT License.
       self.parent.icon = qt.QIcon(iconPath)
 
 
-class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, SulcusPinMixin, CenteringMixin, CondyleCirclesMixin, TibiaTargetsMixin, PlanesMixin, CorrectionMixin, SegmentationMixin, GuideEditMixin, GuideBuildMixin, PinsMixin, SawMixin,
+class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, TrochleaGuideMixin, SulcusPinMixin, CenteringMixin, CondyleCirclesMixin, TibiaTargetsMixin, PlanesMixin, CorrectionMixin, SegmentationMixin, GuideEditMixin, GuideBuildMixin, PinsMixin, SawMixin,
                       ScriptedLoadableModuleWidget):
     """
     Base widget that manages the measurement groups
@@ -187,7 +189,10 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
     # Per-bone lookups kept as dictionaries for the existing callers; filled from BONES.
     # Which measurement feeds the "suggest" button / prediction for each correction and bone.
     WEDGE_MEASUREMENT_NAME = property(lambda self: {b.name: b.wedge_measurement for b in self.BONES})
-    ROTATION_MEASUREMENT_NAME = property(lambda self: {b.name: b.rotation_measurement for b in self.BONES})
+    # tibia: the torsion is corrected against the distal cochlea (tibial torsion) or the metatarsal axis
+    ROTATION_MEASUREMENT_NAME = property(lambda self: {
+        b.name: ("Tibial Metatarsal Angle" if b.name == "Tibia" and hasattr(self, "_tibia_torsion_key")
+                 and self._tibia_torsion_key() == "tma" else b.rotation_measurement) for b in self.BONES})
     # Default target ("Zielwert") each measurement should read after correction, per bone. The
     # rotation targets are placeholders - they MUST be reviewed and set by the vet.
     WEDGE_TARGET_DEFAULT = property(lambda self: {b.name: b.wedge_target_default for b in self.BONES})
@@ -790,6 +795,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
                                          if hasattr(self, "_sync_sulcus_visibility") and hasattr(self, "guide_gap") else None)
         # opening / closing the guide panel switches the uncut bone on / off in 3D (saw guide vs. preview)
         guide_collapsible_button.connect('contentsCollapsed(bool)', lambda collapsed: (
+            None if collapsed or getattr(self, "_pin_picker", None) is not None else self._install_pin_picker(),
             None if collapsed else self._on_planning_section_opened(self._show_osteotomy_view),
             self._sync_original_segmentation()))
         guide_layout = qt.QVBoxLayout(guide_collapsible_button)
@@ -817,13 +823,21 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
         self.guide_mode_reduction.setChecked(True)
         self._guide_mode = "reduction"
         self._guide_mode_group = qt.QButtonGroup()
+        self.guide_mode_trochlea = qt.QRadioButton("3. Trochlea")
+        self.guide_mode_trochlea.setToolTip(
+            "Femur only, WITHOUT an osteotomy: guide on the bone as it is for a trochlear prosthesis - the saw "
+            "slot of the PGR resection or the guide pin of the MaMaMia prosthesis, held by fixation pins. "
+            "Needs only the femur landmarks of the anatomical frame, no correction planning.")
         self._guide_mode_group.addButton(self.guide_mode_saw)
         self._guide_mode_group.addButton(self.guide_mode_reduction)
-        self.guide_mode_reduction.toggled.connect(lambda _c: self.onGuideModeChanged())
+        self._guide_mode_group.addButton(self.guide_mode_trochlea)
+        for mode_button in (self.guide_mode_reduction, self.guide_mode_saw, self.guide_mode_trochlea):
+            mode_button.toggled.connect(lambda checked: self.onGuideModeChanged() if checked else None)
         mode_row = qt.QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.addWidget(self.guide_mode_reduction)
         mode_row.addWidget(self.guide_mode_saw)
+        mode_row.addWidget(self.guide_mode_trochlea)
         mode_widget = qt.QWidget()
         mode_widget.setLayout(mode_row)
         guide_form.addRow("Guide", mode_widget)
@@ -1078,13 +1092,18 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
                                  "to the others), click a pin to delete it, Cmd/Ctrl + click a pin to move it with the "
                                  "gizmo. The saw guide takes the pins over, pre-angled."),
                                 ("lasso_add", "Lasso +", "Draw around the area to colour (visible surface only)."),
-                                ("lasso_remove", "Lasso -", "Draw around the area to uncolour (visible surface only).")):
+                                ("lasso_remove", "Lasso -", "Draw around the area to uncolour (visible surface only)."),
+                                ("trim", "Trim guide", "Cut the finished guide by hand: draw around the part to remove "
+                                 "(lasso in the 3D view) - everything of the guide inside it, through its whole depth in "
+                                 "the viewing direction, is cut away and the guide rebuilt. The cuts are kept with the "
+                                 "guide (also when it is extruded again); 'Undo trim' takes the last one back.")):
             button = qt.QPushButton(label)
             button.setCheckable(True)
             button.setToolTip(tip)
             button.toggled.connect(lambda checked, k=key: self.onGuideToolToggled(k, checked))
             button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-            tools_row.addWidget(button, *tool_positions[key])
+            if key in tool_positions:            # 'Trim guide' sits under 'Extrude guide'
+                tools_row.addWidget(button, *tool_positions[key])
             self._guide_tool_buttons[key] = button
         # pins are selected by clicking them in the 3D view (reduction guide); the tool button is only
         # used internally for manual pin placement ('Pin distrib.: Manual' -> 'Place pins')
@@ -1114,6 +1133,10 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
         self.guide_pins_delete_button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
         self.guide_pins_delete_button.clicked.connect(self.onDeletePins)
         tools_row.addWidget(self.guide_pins_delete_button, 3, 0)
+        self.guide_undo_trim_button = qt.QPushButton("Undo trim")
+        self.guide_undo_trim_button.setToolTip("Take the last manual cut of this guide back (the guide is rebuilt).")
+        self.guide_undo_trim_button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+        self.guide_undo_trim_button.clicked.connect(self.onUndoGuideTrim)
         self.guide_pin_delete_selected_button = qt.QPushButton("Delete pin")
         self.guide_pin_delete_selected_button.setToolTip(
             "Reduction guide: click a pin in the 3D view to select it (gizmo to move it), then delete it "
@@ -1264,8 +1287,23 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
             widget.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
             widget.setMinimumWidth(60)
             widget.setMinimumHeight(self._reduction_row_height)
+        # trochlea guide (3rd guide): variant and fixation pins in place of the 'MaMaMia prosthesis' switch
+        self.trochlea_variant = combo(list(self.TROCHLEA_VARIANT_ITEMS), "MaMaMia pin",
+                                      "Trochlea guide: 'MaMaMia pin' = sleeve over the pin axis for the MaMaMia "
+                                      "cutter; 'PGR cut' = saw slot in the cut plane of the trochlea (perpendicular "
+                                      "to the pin axis, 'Cut depth' below the pin entry).")
+        self.trochlea_pins_button = qt.QPushButton("Fixation pins")
+        self.trochlea_pins_button.setToolTip(
+            "Trochlea guide: click on the bone to set a fixation pin (click it again to remove it); 2-3 pins, "
+            "parallel to the pin axis, outside the PGR resection. 'Finish pins' builds them.")
+        for widget in (self.trochlea_variant, self.trochlea_pins_button):
+            widget.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
+            widget.setMinimumWidth(60)
+            widget.setMinimumHeight(self._reduction_row_height)
         sulcus_grid.addWidget(self.sulcus_pin_button, 0, 0, 1, 2)
+        sulcus_grid.addWidget(self.trochlea_variant, 0, 0, 1, 2)
         sulcus_grid.addWidget(self.sulcus_plane_checkbox, 0, 2, 1, 2)
+        sulcus_grid.addWidget(self.trochlea_pins_button, 2, 0, 1, 4)
         sulcus_grid.addWidget(sulcus_pin_label, 1, 0)
         sulcus_grid.addWidget(self.guide_sulcus_pin, 1, 1)
         sulcus_grid.addWidget(sulcus_depth_label, 1, 2)
@@ -1282,6 +1320,10 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
         self.guide_sulcus_pin.currentIndexChanged.connect(lambda _i: self._on_sulcus_pin_changed())
         self.sulcus_plane_checkbox.toggled.connect(lambda _on: self._on_sulcus_pin_changed())
         self.sulcus_depth.valueChanged.connect(lambda _v: self._on_sulcus_pin_changed())
+        self.trochlea_variant.currentIndexChanged.connect(lambda _i: self._on_trochlea_variant_changed())
+        self.trochlea_pins_button.clicked.connect(self.onTrochleaPins)
+        self.trochlea_variant.setVisible(False)
+        self.trochlea_pins_button.setVisible(False)
         self._update_guide_tool_visibility()        # again, now that the parameter fields exist
         self.guide_extrude_button = qt.QPushButton("Extrude guide body")
         self.guide_extrude_button.clicked.connect(self.onExtrudeGuideBody)
@@ -1297,7 +1339,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
             "Label with patient no., bone, side and an arrow to proximal - built with 'Extrude guide'. "
             "'Break-off tag': a small plate at the proximal end of the guide on a thin neck, broken off with "
             "pliers when no longer needed. 'On the guide': raised text on a free flat area of the guide.")
-        # workflow order: Extrude | Label, below Export guides | Export bone STL | Export corrected bone
+        # workflow order: Extrude | Label, Trim guide | Undo trim, below Export guides | Export bone STL | Export corrected bone
         self.guide_extrude_button.setText("Extrude guide")
         self.guide_extrude_button.setToolTip("Build the guide body (guide body, saw blocks / pin bosses, label).")
         self.guide_export_bone_button = qt.QPushButton("Export bone STL...")
@@ -1321,6 +1363,10 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
             button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
             button.setMinimumWidth(60)
             extrude_row.addWidget(button, 0, index)
+        # manual trim of the finished guide: right after 'Extrude guide'
+        for index, button in enumerate((self._guide_tool_buttons["trim"], self.guide_undo_trim_button)):
+            button.setMinimumWidth(60)
+            extrude_row.addWidget(button, 1, index)
         export_row = qt.QHBoxLayout()
         export_row.setContentsMargins(0, 0, 0, 0)
         export_row.setSpacing(6)
@@ -1328,7 +1374,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
             button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
             button.setMinimumWidth(60)
             export_row.addWidget(button, 1)
-        extrude_row.addLayout(export_row, 1, 0, 1, 2)
+        extrude_row.addLayout(export_row, 2, 0, 1, 2)
         self.export_report_button = qt.QPushButton("Export planning report (PDF)...")
         self.export_report_button.setToolTip(
             "One PDF for the patient file: all measurements, target values and calculated corrections, the "
@@ -1336,7 +1382,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
             "settings and a picture of the 3D view.")
         self.export_report_button.clicked.connect(lambda: self.onExportPlanningReport(self.guide_status))
         self.export_report_button.setMinimumHeight(self._reduction_row_height)
-        extrude_row.addWidget(self.export_report_button, 2, 0, 1, 2)
+        extrude_row.addWidget(self.export_report_button, 3, 0, 1, 2)
         extrude_row.setColumnStretch(0, 1)
         extrude_row.setColumnStretch(1, 1)
         extrude_widget = qt.QWidget()
@@ -1592,6 +1638,26 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
             return
         if not path.lower().endswith(".stl"):
             path += ".stl"
+        # pin tracts of the planned guides of THIS bone and side as holes (pin \u00d8 + clearance)
+        tract_note = ""
+        if len(parts) > 1 and level == self.osteotomy_bone.currentText and side == self.osteotomy_side.currentText:
+            cylinders = []
+            if hasattr(self, "_osteotomy_pin_tracts"):
+                cylinders += [c for c, _segment, _label in self._osteotomy_pin_tracts()[0]]
+            if hasattr(self, "_trochlea_pin_tracts"):
+                cylinders += [c for c, _label in self._trochlea_pin_tracts()]
+            if cylinders:
+                from DoggyboneLib import bone_export
+                status.setText(f"Drilling {len(cylinders)} pin tract(s) into the {level.lower()} ...")
+                slicer.app.processEvents()
+                with slicer.util.tryWithErrorDisplay("Pin tracts failed.", waitCursor=True):
+                    polydata, info = bone_export.solid_union([polydata], voxel=0.25, exclude=cylinders)
+                tract_note = (f"{len(cylinders)} pin tract(s) as holes (pin \u00d8 + "
+                              f"{self.PIN_TRACT_CLEARANCE:.1f} mm), voxel {info.get('voxel', 0.25):.2f} mm")
+        elif len(parts) > 1:
+            tract_note = (f"No pin tracts: the pins are planned for the {self.osteotomy_side.currentText.lower()} "
+                          f"{self.osteotomy_bone.currentText.lower()} (choose that bone / side to include them).")
+        note = "\n".join(t for t in (note, tract_note) if t)
         triangles = vtk.vtkTriangleFilter()
         triangles.SetInputData(polydata)
         writer = vtk.vtkSTLWriter()
@@ -1862,6 +1928,15 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Sulcus
         if getattr(self, "_bone_volume_node", None) is not None:
             landmark_logic.set_bone_volume(self._bone_volume_node)
         _ml.set_aldfa_target_provider(self._femur_wedge_target)
+
+    def _reload_and_enter(self):
+        """Rebuild the module for the new scene and ENTER the new widget: Slicer does not call enter()
+        again after the reload, so no measurement would be active and no landmark could be placed."""
+        slicer.util.reloadScriptedModule(self.moduleName)
+        module = getattr(slicer.modules, self.moduleName.lower(), None)
+        widget = module.widgetRepresentation().self() if module is not None else None
+        if widget is not None and widget is not self and slicer.util.selectedModule() == self.moduleName:
+            qt.QTimer.singleShot(0, widget.enter)
 
     def enter(self):
         # Called by Slicer whenever the user switches to this module's tab. Also call the base
@@ -3118,6 +3193,7 @@ class MeasurementsPanel(qt.QWidget):
         sphere_source.SetPhiResolution(32)
         sphere_source.Update()
         node.SetAndObservePolyData(sphere_source.GetOutputDataObject(0))
+        node.GetDisplayNode().SetColor(*self.SPHERE_COLORS.get(label, (0.8, 0.8, 0.2)))   # also for older nodes
         if marker:                                       # opaque, red, always on top of the bone surface
             display_node = node.GetDisplayNode()
             display_node.SetColor(1.0, 0.15, 0.15)

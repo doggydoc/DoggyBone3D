@@ -18,6 +18,7 @@ set(MODULE_PYTHON_SCRIPTS
   DoggyboneLib/measurement_logic.py
   DoggyboneLib/measurements.py
   DoggyboneLib/osteotomy_logic.py
+  DoggyboneLib/section_centre.py
   DoggyboneLib/section_logic.py
   DoggyboneUI/__init__.py
   DoggyboneUI/common.py
@@ -33,6 +34,7 @@ set(MODULE_PYTHON_SCRIPTS
   DoggyboneUI/ui_combined.py
   DoggyboneUI/ui_report.py
   DoggyboneUI/ui_sulcus.py
+  DoggyboneUI/ui_trochlea.py
   DoggyboneUI/ui_centering.py
   DoggyboneUI/ui_condyle_circles.py
   )

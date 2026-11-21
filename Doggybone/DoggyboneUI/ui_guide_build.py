@@ -25,8 +25,8 @@ class GuideBuildMixin:
     def _rebuild_other_guide_if_outdated(self):
         """After 'Extrude guide' of one guide: the OTHER guide of this bone is extruded again as well when it
         exists and no longer matches the plan (e.g. the pins changed) - both stay consistent."""
-        if not hasattr(self, "_guide_states"):
-            return
+        if not hasattr(self, "_guide_states") or self._guide_mode_is_trochlea():
+            return                  # the trochlea guide stands alone (no osteotomy, no partner guide)
         first = "reduction" if self._guide_mode_is_reduction() else "saw"
         other = "saw" if first == "reduction" else "reduction"
         if self._guide_states().get(other) != "outdated":
@@ -75,7 +75,7 @@ class GuideBuildMixin:
     def _extrude_guide_body(self):
         """Builds the guide of the current mode; afterwards its key values and warnings are kept on the
         guide itself (shown in the per-guide lines of the status)."""
-        mode = "reduction" if self._guide_mode_is_reduction() else "saw"
+        mode = getattr(self, "_guide_mode", "saw")
         before = self._guide_body_node(mode) if hasattr(self, "_guide_body_node") else None
         before_time = before.GetMTime() if before is not None else -1
         self._extrude_guide_body_now()
@@ -129,6 +129,12 @@ class GuideBuildMixin:
                 bridge_size=self._bridge_size(), wall=self._box_wall())
             if self._guide_mode_is_reduction():
                 slots, slot_notes, pin = [], [], ""          # no saw slots on the reduction guide
+            elif self._guide_mode_is_trochlea():
+                slots, slot_notes, pin = self._plan_trochlea_slot(gap)      # PGR: one slot in the cut plane
+                self._place_saw_box_gizmos(slots)
+                box = slicer.mrmlScene.GetFirstNodeByName(self._saw_box_gizmo_name("trochlea"))
+                if not slots and box is not None and box.GetDisplayNode() is not None:
+                    box.GetDisplayNode().SetVisibility(False)                # MaMaMia: no saw box
             else:
                 slots, slot_notes, pin = self._plan_saw_slots(patch, gap)
                 self._place_saw_box_gizmos(slots)
@@ -143,6 +149,8 @@ class GuideBuildMixin:
                 block_side = 1.0 if float(np.count_nonzero(side_values > 0)) >= 0.5 * len(side_values) else -1.0
             if self._guide_mode_is_reduction():
                 pins, pin_note = self._plan_reduction_pins(mesh, gap)
+            elif self._guide_mode_is_trochlea():
+                pins, pin_note = self._plan_trochlea_pins(mesh, gap)        # fixation pins (+ MaMaMia pin)
             else:
                 pins, pin_note = self._plan_pins(slots, mesh, gap)
                 self._store_planned_pins(pins)
@@ -177,6 +185,7 @@ class GuideBuildMixin:
             side_v = self.osteotomy_side.currentText.lower()
             d_v, _s, _a, frame_error = self._guide_direction_frame(side_v, self.osteotomy_bone.currentText)
             bone_v = self._guide_source_polydata()
+            trims = self._guide_trims() if hasattr(self, "_guide_trims") else []
             if frame_error or bone_v is None:
                 body, volume_info = None, {"error": frame_error or "no bone surface"}
             else:
@@ -184,15 +193,20 @@ class GuideBuildMixin:
                 body, volume_info = guide_logic.sdf_guide_body(
                     bone_v, mesh, selection, d_v, gap, thickness, slots=slots, pins=pins, block=block,
                     parts=parts, bridges=False, trim_undercut=True, rim_round=self.GUIDE_RIM_ROUND,
-                    min_feature=self.GUIDE_MIN_FEATURE, outer_smooth=self.GUIDE_OUTER_SMOOTH, sleeves=True)
+                    min_feature=self.GUIDE_MIN_FEATURE, outer_smooth=self.GUIDE_OUTER_SMOOTH, sleeves=True,
+                    trims=trims, exact_parts=not trims)
             if body is None:
                 self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
                 self.guide_status.setText("Volume guide: " + str(volume_info.get("error", "failed")))
                 return
+            if trims:
+                parts = []          # trimmed: saw block / strut are part of the (cut) volume body, not added exactly
             parts.insert(0, body)
             volume_note = (f"Volume body {volume_info['volume_mm3']:.0f} mm\N{SUPERSCRIPT THREE}"
                            + (f", undercut trimmed {volume_info['undercut_trimmed_mm3']:.0f} mm\N{SUPERSCRIPT THREE}"
                               if volume_info.get("undercut_trimmed_mm3", 0) >= 1 else "")
+                           + (f", trimmed by hand {volume_info['manual_trimmed_mm3']:.0f} mm\N{SUPERSCRIPT THREE}"
+                              if volume_info.get("manual_trimmed_mm3", 0) >= 0.5 else "")
                            + (f", thin edges < {self.GUIDE_MIN_FEATURE:.1f} mm removed "
                               f"({volume_info['thin_removed_mm3']:.1f} mm\N{SUPERSCRIPT THREE})"
                               if volume_info.get("thin_removed_mm3", 0) > 0 else "")
@@ -244,7 +258,13 @@ class GuideBuildMixin:
             if not self._guide_mode_is_reduction():
                 self._show_saw_pin_preview()           # the real sleeves are in the guide now - hide the preview
             closed = "all parts closed" if open_edges == 0 else f"NOT closed ({open_edges} open edges)"
-            if self._guide_mode_is_reduction():
+            if self._guide_mode_is_trochlea():
+                self.guide_status.setText(
+                    f"Trochlea guide ({self._trochlea_variant_text()}) extruded: fit gap {gap:.2f} mm, wall "
+                    f"{thickness:.1f} mm, {closed}." + ("\n" + "; ".join(slot_notes) if slot_notes else "")
+                    + (f"\n{pin_note}" if pin_note else "") + (f"\n{label_note}" if label_note else "")
+                    + (f"\n{volume_note}" if volume_note else ""))
+            elif self._guide_mode_is_reduction():
                 self.guide_status.setText(
                     f"Reduction guide extruded on the corrected fragments: fit gap {gap:.2f} mm, "
                     f"wall {thickness:.1f} mm, {closed}." + (f"\n{pin_note}" if pin_note else "")
@@ -261,7 +281,7 @@ class GuideBuildMixin:
 
     @property
     def GUIDE_BODY_PATTERN(self):
-        return re.compile(r"^Doggybone guide body" + self.BONES.tag_pattern() + r"( \(reduction\))?$")
+        return re.compile(r"^Doggybone guide body" + self.BONES.tag_pattern() + r"( \((reduction|trochlea)\))?$")
 
     def _all_guide_bodies(self):
         """Every finished guide body in the scene: [(node, side, bone, mode)], femur before tibia,
@@ -276,16 +296,17 @@ class GuideBuildMixin:
             if polydata is None or polydata.GetNumberOfPoints() == 0:
                 continue
             bone = node.GetAttribute("Doggybone.GuideBone") or self.BONES.for_tag(match.group(1)).name
-            mode = node.GetAttribute("Doggybone.GuideMode") or ("reduction" if match.group(2) else "saw")
+            mode = node.GetAttribute("Doggybone.GuideMode") or (match.group(3) if match.group(2) else "saw")
             side = node.GetAttribute("Doggybone.GuideSide")       # None: built before sides were stored
             found.append((node, side, bone, mode))
-        found.sort(key=lambda item: (self.BONES.order(item[2]), item[3] != "saw"))
+        found.sort(key=lambda item: (self.BONES.order(item[2]), {"saw": 0, "reduction": 1}.get(item[3], 2)))
         return found
 
     # What a guide is built from; the export warns when one of these changed after the guide was built.
     PLAN_PART_NAMES = {"planes": "cutting planes", "correction": "correction / fine shift",
                        "reduction pins": "reduction pins", "saw pins": "saw guide pins",
                        "saw blocks": "saw block size / position", "footprint": "painted footprint",
+                       "trochlea plan": "trochlea pin / cut plane", "trochlea pins": "fixation pins",
                        "bone surface": "bone segmentation"}
 
     @staticmethod
@@ -306,7 +327,7 @@ class GuideBuildMixin:
         import hashlib
         side = side.lower()
         tag = self._bone_tag(bone)
-        suffix = " (reduction)" if mode == "reduction" else ""
+        suffix = self.GUIDE_MODE_SUFFIX.get(mode, "")
         get = slicer.mrmlScene.GetFirstNodeByName
 
         def digest(text):
@@ -331,6 +352,24 @@ class GuideBuildMixin:
             return "none" if node is None else self._polydata_fingerprint(node.GetPolyData())
 
         parts = {}
+        if mode == "trochlea":
+            # no osteotomy: the trochlea gizmo (pin axis / cut plane), the variant with its pin size and cut
+            # depth (stored on the gizmo when the guide is built), the fixation pins and the saw box
+            gizmo = get(f"Doggybone {side} sulcus pin gizmo")
+            if gizmo is None:
+                plan_text = "none"
+            else:
+                origin, axes = [0.0] * 3, [[0.0] * 3 for _ in range(3)]
+                gizmo.GetOriginWorld(origin)
+                gizmo.GetAxesWorld(*axes)
+                plan_text = (",".join(f"{v:.2f}" for v in origin + axes[2]) + "|"
+                             + (gizmo.GetAttribute("Doggybone.TrochleaPlan") or ""))
+            parts["trochlea plan"] = digest(plan_text)
+            parts["trochlea pins"] = digest(markups_text(get("Doggybone guide pins" + tag + suffix)))
+            parts["saw blocks"] = digest(markups_text(get(f"Doggybone saw box{tag} trochlea")))
+            parts["footprint"] = digest(model_text(get("Doggybone guide footprint" + tag + suffix)))
+            parts["bone surface"] = digest(model_text(get("Doggybone guide bone surface" + tag + suffix)))
+            return parts
         parts["planes"] = digest(plane_text(get(self._plane_node_name(side, bone))) + "|" +
                                  plane_text(get(self._distal_plane_node_name(side, bone))))
         transform = get(self._preview_node_names(side, bone)[2])
@@ -443,7 +482,7 @@ class GuideBuildMixin:
             side_text = side or self.osteotomy_side.currentText
             file_name = self._export_file_name(self._bone_config(bone).file_code,
                                                "dx" if side_text == "Right" else "sx",
-                                               "red" if mode == "reduction" else "cut")
+                                               self._guide_file_suffix(node, mode))
             jobs.append((node, side, side_text, bone, mode, os.path.join(folder, file_name)))
         # side check: the file name and the label on the guide carry dx / sx - compare the side of
         # each guide with the side its landmarks actually form before anything is written
@@ -468,7 +507,7 @@ class GuideBuildMixin:
             node, side, side_text, bone, mode, path = job
             changed = self._guide_changed_parts(node, side, bone, mode)
             if changed:
-                kind = "reduction guide" if mode == "reduction" else "osteotomy guide"
+                kind = self._guide_kind_text(mode)
                 outdated.append(f"{side_text} {bone.lower()} {kind}: changed since it was built ({', '.join(changed)}) "
                                 f"- press 'Extrude guide' for this guide, then export again")
             else:
@@ -487,7 +526,7 @@ class GuideBuildMixin:
             return
         lines, problems = [], 0
         for node, side, side_text, bone, mode, path in jobs:
-            kind = "reduction guide" if mode == "reduction" else "osteotomy guide"
+            kind = self._guide_kind_text(mode)
             label = f"{side_text} {bone.lower()} {kind}"
             pieces, open_edges = self._mesh_check(node.GetPolyData())
             ok, b = self._write_centred_stl(node.GetPolyData(), path)
@@ -541,7 +580,7 @@ class GuideBuildMixin:
         side = node.GetAttribute("Doggybone.GuideSide")
         side_text = side or self.osteotomy_side.currentText
         bone = node.GetAttribute("Doggybone.GuideBone") or self.osteotomy_bone.currentText
-        mode = node.GetAttribute("Doggybone.GuideMode") or ("reduction" if self._guide_mode_is_reduction() else "saw")
+        mode = node.GetAttribute("Doggybone.GuideMode") or getattr(self, "_guide_mode", "saw")
         try:
             changed = self._guide_changed_parts(node, side, bone, mode)
         except Exception:
@@ -554,7 +593,7 @@ class GuideBuildMixin:
             return
         default_name = self._export_file_name(self._bone_config(bone).file_code,
                                               "dx" if side_text == "Right" else "sx",
-                                              "red" if mode == "reduction" else "cut")    # name-number-fem/tib-dx/sx-red/cut.stl
+                                              self._guide_file_suffix(node, mode))  # name-number-fem/tib-dx/sx-red/cut/pgr/mmm.stl
         start_dir = getattr(self, "_last_stl_dir", None) or qt.QDir.homePath()
         path = qt.QFileDialog.getSaveFileName(slicer.util.mainWindow(), "Export cutting guide",
                                               os.path.join(start_dir, default_name), "STL (*.stl)")
@@ -606,6 +645,8 @@ class GuideBuildMixin:
                 except Exception:
                     logging.exception("Doggybone: bone switch step failed (continuing)")
         self._selected_pin_id = None
+        if hasattr(self, "_sync_trochlea_mode_for_bone"):
+            self._sync_trochlea_mode_for_bone(new)    # trochlea guide: femur only - else back to the saw guide
         self._pin_rows_active = False                 # the rows / handles of the other bone are not ours
         self._pin_row_frames = None
         mode = getattr(self, "_guide_mode", "saw")
@@ -650,6 +691,7 @@ class GuideBuildMixin:
             return [self.GUIDE_FOOTPRINT_NAME, self.GUIDE_BODY_NAME,
                     self.GUIDE_PIN_AXES_NAME, self.GUIDE_PINS_NAME] + (
                         [self.PIN_ROW_HANDLES, self.PIN_GIZMO] if mode == "reduction"
+                        else [self._saw_box_gizmo_name("trochlea")] if mode == "trochlea"
                         else [self._saw_box_gizmo_name("proximal"), self._saw_box_gizmo_name("distal")])
         finally:
             self._guide_mode = saved
@@ -867,6 +909,11 @@ class GuideBuildMixin:
                 buttons[key].setVisible(full)
         if getattr(self, "_brush_radius_widget", None) is not None:
             self._brush_radius_widget.setVisible(full)
+        # manual trims: only for guides built from a painted footprint (not the pin bar)
+        if "trim" in buttons:
+            buttons["trim"].setVisible(full)
+        if getattr(self, "guide_undo_trim_button", None) is not None:
+            self.guide_undo_trim_button.setVisible(full)
         if getattr(self, "guide_delete_button", None) is not None:
             # pin bar: 'Delete pins' next to 'Place pins' is the one delete button
             self.guide_delete_button.setVisible(full)
@@ -878,11 +925,14 @@ class GuideBuildMixin:
         if getattr(self, "guide_pins_delete_button", None) is not None:
             # footprint variant: remove only the pins, keep the painted footprint (pin bar: 'Delete')
             self.guide_pins_delete_button.setVisible(reduction and full)
+        # trochlea guide: no osteotomy - no shortening holes, no hinge (one cut at most)
+        not_trochlea = ("+Holes P", "+Holes D", "Hinge stop", "Hinge strut")
         for label, (text, field) in getattr(self, "_guide_field_labels", {}).items():
             if label == "Pin size":
                 continue
-            text.setVisible(full)
-            field.setVisible(full)
+            visible = full and not (self._guide_mode_is_trochlea() and label in not_trochlea)
+            text.setVisible(visible)
+            field.setVisible(visible)
         self._place_diameter_field()
         # bar height / web width: defaults are used, not shown for the pin bar
         grid = self.reduction_options_widget.layout() if getattr(self, "reduction_options_widget", None) else None
@@ -900,6 +950,10 @@ class GuideBuildMixin:
                 "Reduction guide: place the pins on the corrected bone ('Place pins', click a pin to move "
                 "it), then 'Extrude guide'. The saw guide takes these pins over."
                 if self._guide_mode_is_reduction() else
+                "Trochlea guide (femur, no osteotomy): place the pin / cut plane with its gizmo, paint the "
+                "footprint on the trochlea with Brush + / Lasso +, set 2-3 fixation pins ('Fixation pins', "
+                "click on the bone), then 'Extrude guide'."
+                if self._guide_mode_is_trochlea() else
                 "Footprint = coloured area on the bone surface where the guide sits. Paint it by hand "
                 "with Brush + / Lasso + anywhere on the outer bone surface around the osteotomy (rotate "
                 "the view as needed), then 'Extrude guide'.")
@@ -909,21 +963,28 @@ class GuideBuildMixin:
         """After widgets were shown / hidden: lay the guide panel out again at once (otherwise the
         rows keep their old, too small height until the panel is resized - fields overlap)."""
         box = getattr(self, "_guide_collapsible", None)
-        if box is None or box.layout() is None:
-            return
-        for widget in (getattr(self, "reduction_options_widget", None), box):
-            if widget is not None:
-                widget.updateGeometry()
-        box.layout().invalidate()
-        box.layout().activate()
+        try:
+            if box is None or box.layout() is None:
+                return
+            for widget in (getattr(self, "reduction_options_widget", None), box):
+                if widget is not None:
+                    widget.updateGeometry()
+            box.layout().invalidate()
+            box.layout().activate()
+        except ValueError:
+            pass                            # deferred call after the widget was destroyed (reload / exit)
 
     def onGuideModeChanged(self):
+        if getattr(self, "_pin_picker", None) is None and hasattr(self, "_install_pin_picker"):
+            self._install_pin_picker()        # e.g. after a module Reload without entering the module again
         self._on_guide_mode_changed()
         if hasattr(self, "_sync_sulcus_visibility"):
             self._sync_sulcus_visibility()              # MaMaMia pin: saw guide only
 
     def _on_guide_mode_changed(self):
-        mode = "reduction" if self.guide_mode_reduction.checked else "saw"
+        trochlea = getattr(self, "guide_mode_trochlea", None)
+        mode = ("reduction" if self.guide_mode_reduction.checked else
+                "trochlea" if trochlea is not None and trochlea.checked else "saw")
         if mode == getattr(self, "_guide_mode", "saw"):
             return
         self._stop_guide_edit()
@@ -932,8 +993,8 @@ class GuideBuildMixin:
         if getattr(self, "reduction_options_widget", None) is not None:
             self.reduction_options_widget.setVisible(mode == "reduction")
         self._update_guide_tool_visibility()
-        other = "saw" if mode == "reduction" else "reduction"
-        for visible, names in ((False, self._guide_nodes_of_mode(other)), (True, self._guide_nodes_of_mode(mode))):
+        hidden = [name for other in self._other_guide_modes(mode) for name in self._guide_nodes_of_mode(other)]
+        for visible, names in ((False, hidden), (True, self._guide_nodes_of_mode(mode))):
             for name in names:
                 node = slicer.mrmlScene.GetFirstNodeByName(name)
                 if node is not None and node.GetDisplayNode() is not None:
@@ -961,7 +1022,7 @@ class GuideBuildMixin:
             seg_display.SetVisibility(True)
             has_combined = (combined is not None and combined.GetPolyData() is not None
                             and combined.GetPolyData().GetNumberOfPoints() > 0)
-            show_3d = mode == "saw" or not has_combined
+            show_3d = mode != "reduction" or not has_combined
             if hasattr(seg_display, "SetVisibility3D"):
                 seg_display.SetVisibility3D(show_3d)
             if hasattr(seg_display, "SetVisibility2D"):
@@ -969,6 +1030,10 @@ class GuideBuildMixin:
         if self._compare_mode():
             self._apply_compare_views()               # compare mode: the original stays in the left 3D view
         note = self._show_saw_pin_preview()          # hidden in the reduction mode
+        if mode == "trochlea":
+            self.guide_status.setText(self._trochlea_start_text())
+            self._warn_guides_outdated()
+            return
         if mode == "saw":
             self.guide_status.setText("Saw guide: paint / edit the cutting guide on the bone as it is."
                                       + (f"\n{note}" if note else ""))

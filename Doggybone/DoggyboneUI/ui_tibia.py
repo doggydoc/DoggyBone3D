@@ -38,7 +38,19 @@ TIBIA_TARGET_ROWS = [
 class TibiaTargetsMixin:
 
     # ------------------------------------------------------------------ UI
+    TORSION_REFERENCES = (("Cochlea (distal tibia)", "torsion"), ("Metatarsal axis (foot)", "tma"))
+
     def _build_tibia_targets(self, form_layout):
+        # torsion of the tibia: corrected EITHER against the distal cochlea axis (tibial torsion) OR against
+        # the metatarsal axis (tibio-metatarsal rotation) - the two rows are exclusive
+        self.tibia_torsion_reference = qt.QComboBox()
+        self.tibia_torsion_reference.addItems([text for text, _key in self.TORSION_REFERENCES])
+        self.tibia_torsion_reference.setToolTip(
+            "Reference of the torsion correction: 'Cochlea' = tibial torsion (proximal condylar axis vs. the "
+            "distal cochlea axis); 'Metatarsal axis' = tibio-metatarsal rotation (condylar axis vs. the "
+            "talus-metatarsal axis, i.e. the foot). Only the chosen one is corrected (its 'Use' box), the "
+            "other is only predicted.")
+        self.tibia_torsion_reference.currentIndexChanged.connect(lambda _i: self._on_torsion_reference_changed())
         self.tibia_targets_widget = qt.QWidget()
         grid = qt.QGridLayout(self.tibia_targets_widget)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -71,8 +83,14 @@ class TibiaTargetsMixin:
         refresh = qt.QPushButton("Update current values")
         refresh.clicked.connect(self._refresh_tibia_current)
         grid.addWidget(refresh, len(TIBIA_TARGET_ROWS) + 1, 0, 1, 5)
+        torsion_row = qt.QHBoxLayout()
+        torsion_row.setContentsMargins(0, 0, 0, 0)
+        torsion_row.addWidget(qt.QLabel("Torsion correction via"))
+        torsion_row.addWidget(self.tibia_torsion_reference, 1)
+        grid.addLayout(torsion_row, len(TIBIA_TARGET_ROWS) + 2, 0, 1, 5)
         form_layout.addRow(self.tibia_targets_widget)
         self._restore_tibia_targets()
+        self._apply_torsion_reference()
         self.calculated_sagittal = qt.QDoubleSpinBox()
         self.calculated_sagittal.setRange(-180.0, 180.0)
         self.calculated_sagittal.setSuffix(" °")
@@ -91,10 +109,46 @@ class TibiaTargetsMixin:
             node.SetHideFromEditors(True)
         return node
 
+    def _tibia_torsion_key(self):
+        """'torsion' (distal cochlea) or 'tma' (metatarsal axis): the row the torsion is corrected with."""
+        box = getattr(self, "tibia_torsion_reference", None)
+        if box is None:
+            return "torsion"
+        return self.TORSION_REFERENCES[max(0, box.currentIndex)][1]
+
+    def _apply_torsion_reference(self):
+        """Only the chosen torsion row can be used for the correction; the other is unchecked (predicted only)."""
+        rows = getattr(self, "tibia_target_rows", None)
+        if not rows:
+            return
+        chosen = self._tibia_torsion_key()
+        for key in ("torsion", "tma"):
+            use = rows[key]["use"]
+            was = use.blockSignals(True)
+            if key != chosen:
+                use.setChecked(False)
+            use.setEnabled(key == chosen)
+            use.blockSignals(was)
+            for part in ("target", "current", "planned"):
+                rows[key][part].setEnabled(key == chosen)
+
+    def _on_torsion_reference_changed(self):
+        rows = getattr(self, "tibia_target_rows", None)
+        if not rows:
+            return
+        chosen = self._tibia_torsion_key()
+        was = rows[chosen]["use"].blockSignals(True)
+        rows[chosen]["use"].setChecked(True)            # switching the reference means: correct with it
+        rows[chosen]["use"].blockSignals(was)
+        self._apply_torsion_reference()
+        self._rotation_target_edited = getattr(self, "_rotation_target_edited", set()) - {"Tibia"}
+        self._on_tibia_targets_changed()
+
     def _save_tibia_targets(self):
         if getattr(self, "_restoring_tibia_targets", False):
             return
         node = self._tibia_targets_node(create=True)
+        node.SetParameter("torsion.reference", self._tibia_torsion_key())
         for key, row in self.tibia_target_rows.items():
             node.SetParameter(f"{key}.target", str(float(row["target"].value)))
             node.SetParameter(f"{key}.use", "1" if row["use"].checked else "0")
@@ -105,6 +159,13 @@ class TibiaTargetsMixin:
             return
         self._restoring_tibia_targets = True
         try:
+            reference = node.GetParameter("torsion.reference")
+            box = getattr(self, "tibia_torsion_reference", None)
+            if box is not None and reference:
+                index = next((i for i, (_t, k) in enumerate(self.TORSION_REFERENCES) if k == reference), 0)
+                was = box.blockSignals(True)
+                box.setCurrentIndex(index)
+                box.blockSignals(was)
             for key, row in self.tibia_target_rows.items():
                 value, use = node.GetParameter(f"{key}.target"), node.GetParameter(f"{key}.use")
                 for widget, setter, arg in ((row["target"], row["target"].setValue, float(value) if value else None),
@@ -136,7 +197,7 @@ class TibiaTargetsMixin:
         # keep the classic two target fields consistent (used for the start tilt of the second
         # plane and the status texts): frontal = aMPTA + aMDTA - 180, torsion = tibial torsion
         for widget, value in ((self.target_wedge_value, targets["ampta"][0] + targets["amdta"][0] - 180.0),
-                              (self.target_rotation_value, targets["torsion"][0])):
+                              (self.target_rotation_value, targets[self._tibia_torsion_key()][0])):
             was = widget.blockSignals(True)
             widget.setValue(value)
             widget.blockSignals(was)

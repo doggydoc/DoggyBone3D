@@ -1737,7 +1737,7 @@ class CorrectionMixin:
         if combined is None or combined.GetPolyData() is None or combined.GetPolyData().GetNumberOfPoints() == 0:
             return
         guide_panel = getattr(self, "_guide_collapsible", None)
-        saw_guide_view = (getattr(self, "_guide_mode", "saw") == "saw" and guide_panel is not None
+        saw_guide_view = (getattr(self, "_guide_mode", "saw") != "reduction" and guide_panel is not None
                           and not guide_panel.collapsed)
         display = segmentation_node.GetDisplayNode()
         if hasattr(display, "SetVisibility3D"):
@@ -2009,8 +2009,8 @@ class CorrectionMixin:
         self._clear_compare_views()
         if hasattr(self, "_guide_nodes_of_mode"):        # guides as the guide panel's mode says again
             mode = getattr(self, "_guide_mode", "saw")
-            other = "saw" if mode == "reduction" else "reduction"
-            for visible, names in ((False, self._guide_nodes_of_mode(other)), (True, self._guide_nodes_of_mode(mode))):
+            hidden = [n for other in self._other_guide_modes(mode) for n in self._guide_nodes_of_mode(other)]
+            for visible, names in ((False, hidden), (True, self._guide_nodes_of_mode(mode))):
                 for name in names:
                     node = slicer.mrmlScene.GetFirstNodeByName(name)
                     if node is not None and node.GetDisplayNode() is not None:
@@ -2478,6 +2478,12 @@ class CorrectionMixin:
                 removals.append((disc, on_moving))
                 sulcus_note = (f", sulcus disc for the MaMaMia prosthesis cut off ({self.sulcus_depth.value:.1f} mm "
                                "below the pin entry)")
+            # pin tracts of the planned pins as holes (pin Ø + clearance) - the printed model takes the pins
+            tracts, moved_segment = self._osteotomy_pin_tracts() if hasattr(self, "_osteotomy_pin_tracts") else ([], None)
+            for cylinder, segment, _label in tracts:
+                removals.append((cylinder, segment == moved_segment))
+            if tracts:
+                sulcus_note += f", {len(tracts)} pin tract(s) as holes"
             solid, info = bone_export.corrected_solid(fixed.GetPolyData(), moving.GetPolyData(), H,
                                                       cuts[fixed_name], cuts[moving_name], others=others,
                                                       removals=removals)

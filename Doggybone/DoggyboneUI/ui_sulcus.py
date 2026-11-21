@@ -23,9 +23,14 @@ class SulcusPinMixin:
         return f"Doggybone {side} sulcus pin gizmo", f"Doggybone {side} sulcus pin"
 
     def _sulcus_diameter(self):
+        """Pin diameter while the trochlea pin / cut plane is in use (saw guide: 'MaMaMia prosthesis' on;
+        trochlea guide: always - its gizmo carries the pin axis AND the PGR cut plane), else None."""
         button = getattr(self, "sulcus_pin_button", None)
         box = getattr(self, "guide_sulcus_pin", None)
-        if button is None or box is None or not button.checked:
+        if box is None:
+            return None
+        trochlea = getattr(self, "_guide_mode", "saw") == "trochlea"
+        if not trochlea and (button is None or not button.checked):
             return None
         return float(box.currentText.split()[0])
 
@@ -43,8 +48,9 @@ class SulcusPinMixin:
         """For the export of the osteotomised femur: the external disc of the sulcus as a closed body
         (cylinder around the pin axis, radius of the shown cut plane, from the cut plane 'Cut depth' below
         the pin's entry out to well above the bone) and the pin entry - or None (option off / no pin)."""
-        if self._sulcus_diameter() is None:
-            return None
+        button = getattr(self, "sulcus_pin_button", None)
+        if button is None or not button.checked or self._sulcus_diameter() is None:
+            return None             # only the femoral saw guide's MaMaMia option shapes the corrected bone
         pin = self._sulcus_pin_plan(float(self.guide_gap.value))
         if pin is None:
             return None
@@ -86,7 +92,9 @@ class SulcusPinMixin:
         show = getattr(self, "sulcus_plane_checkbox", None)
         if pin is None and self._sulcus_diameter() is not None:
             pin = self._sulcus_pin_plan(float(self.guide_gap.value))
-        if pin is None or show is None or not show.checked:
+        # trochlea guide: the cut plane is always shown (PGR and MaMaMia) - the cut is planned with it
+        trochlea = getattr(self, "_guide_mode", "saw") == "trochlea"
+        if pin is None or show is None or not (show.checked or trochlea):
             if node is not None:
                 slicer.mrmlScene.RemoveNode(node)
             return None
@@ -156,11 +164,12 @@ class SulcusPinMixin:
         gizmo_name, pin_name = self._sulcus_names(side)
         diameter = self._sulcus_diameter()
         if diameter is None:
+            # option off: hidden, not deleted - the trochlea guide uses the same gizmo
             for name in (gizmo_name, pin_name, self._sulcus_plane_name(side)):
                 node = slicer.mrmlScene.GetFirstNodeByName(name)
-                if node is not None:
-                    slicer.mrmlScene.RemoveNode(node)
-            self.guide_status.setText("MaMaMia pin removed.")
+                if node is not None and node.GetDisplayNode() is not None:
+                    node.GetDisplayNode().SetVisibility(False)
+            self.guide_status.setText("MaMaMia pin off (not built into the saw guide).")
             return
         frame, error = self._sulcus_frame(side)
         if error:
@@ -282,6 +291,8 @@ class SulcusPinMixin:
         lean = ("perpendicular to the shaft" if abs(tilt) < 0.05 else
                 f"entry end tilted {abs(tilt):.1f}° {'distally' if tilt > 0 else 'proximally'}")
         depth = self._update_sulcus_cut_plane(pin)
+        if getattr(self, "_guide_mode", "saw") == "trochlea" and hasattr(self, "_store_trochlea_plan"):
+            self._store_trochlea_plan()
         self._sulcus_report = dict(diameter=diameter, to_shaft=to_shaft, tilt=tilt, bone_length=pin["bone_length"],
                                    cut_depth=depth)
         self.guide_status.setText(
@@ -289,8 +300,10 @@ class SulcusPinMixin:
             f"sagittal: {lean} (angle to the femoral shaft axis {to_shaft:.1f}°), "
             f"bone along the pin {pin['bone_length']:.1f} mm"
             + (f", cut plane {depth:.1f} mm below the entry. " if depth is not None else ". ")
-            + "Arrows: shift in the frontal plane, ring: tilt in the sagittal plane. Built into the saw guide "
-            "with 'Extrude guide'.")
+            + "Arrows: shift in the frontal plane, ring: tilt in the sagittal plane. "
+            + ("PGR: the saw slot lies in the cut plane - built with 'Extrude guide'."
+               if getattr(self, "_guide_mode", "saw") == "trochlea" and self._trochlea_variant() == "pgr"
+               else "Built into the guide with 'Extrude guide'."))
 
     def _sulcus_pin_plan(self, gap):
         """The sulcus pin as a guide pin dict (sleeve + bore in the saw guide), or None."""
@@ -312,12 +325,23 @@ class SulcusPinMixin:
     def _sync_sulcus_visibility(self):
         """The MaMaMia pin belongs to the saw guide (uncut bone): its controls, gizmo, pin and cut plane are
         shown only with the guide section open in saw mode on the femur - never in the reduction guide."""
-        saw = getattr(self, "_guide_mode", "saw") == "saw"
+        mode = getattr(self, "_guide_mode", "saw")
+        trochlea = mode == "trochlea"
+        saw = mode == "saw" or trochlea
         panel = getattr(self, "_guide_collapsible", None)
         femur = self.osteotomy_bone.currentText == self.SULCUS_BONE
         widget = getattr(self, "_sulcus_widget", None)
         if widget is not None:
             widget.setVisible(saw and femur)
+        trochlea_button = getattr(self, "guide_mode_trochlea", None)
+        if trochlea_button is not None:
+            trochlea_button.setEnabled(femur)                  # the trochlea guide: femur only
+        # saw guide: the 'MaMaMia prosthesis' switch; trochlea guide: its variant and fixation pins instead
+        for name, visible in (("sulcus_pin_button", not trochlea), ("trochlea_variant", trochlea),
+                              ("trochlea_pins_button", trochlea)):
+            item = getattr(self, name, None)
+            if item is not None:
+                item.setVisible(visible)
         show = (saw and femur and panel is not None and not panel.collapsed
                 and self._sulcus_diameter() is not None)
         side = self._sulcus_side()

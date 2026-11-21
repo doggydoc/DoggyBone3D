@@ -260,6 +260,8 @@ class PinsMixin:
         return cache[key]
 
     def _pin_diameter(self):
+        if self._guide_mode_is_trochlea():
+            return self._trochlea_pin_diameter()
         chosen = self.guide_pin.currentText
         if chosen.startswith("Auto"):
             return guide_logic.auto_pin_diameter(self._bone_diameter_at_cuts())
@@ -974,6 +976,92 @@ class PinsMixin:
     # --- pins set AFTER the reduction (on the corrected bone) --------------------------------
     REDUCTION_PIN_MARKS = property(lambda self: "Doggybone guide pins" + self._bone_tag() + " (reduction)")
 
+    # --- pin tracts for the bone STL exports ---------------------------------------------------------
+    PIN_TRACT_CLEARANCE = 0.2          # mm added to the pin diameter: the printed hole takes the pin
+
+    @staticmethod
+    def _tract_cylinder(entry, far, axis, radius, overshoot=3.0):
+        """Closed cylinder along a pin from `overshoot` mm outside its entry to beyond its far bone hit."""
+        a = guide_logic.unit(np.asarray(axis, float))
+        top = np.asarray(entry, float) + overshoot * a
+        bottom = np.asarray(far, float) - overshoot * a
+        length = float(np.linalg.norm(top - bottom))
+        cylinder = vtk.vtkCylinderSource()                  # along y, centred at the origin
+        cylinder.SetRadius(float(radius))
+        cylinder.SetHeight(length)
+        cylinder.SetResolution(24)
+        cylinder.CappingOn()
+        y = np.array([0.0, 1.0, 0.0])
+        rot_axis = np.cross(y, a)
+        angle = float(np.degrees(np.arccos(np.clip(float(np.dot(y, a)), -1.0, 1.0))))
+        transform = vtk.vtkTransform()
+        transform.PostMultiply()
+        if np.linalg.norm(rot_axis) > 1e-9:
+            transform.RotateWXYZ(angle, *[float(v) for v in rot_axis])
+        elif float(np.dot(y, a)) < 0:
+            transform.RotateX(180.0)
+        transform.Translate(*[float(v) for v in 0.5 * (top + bottom)])
+        placed = vtk.vtkTransformPolyDataFilter()
+        placed.SetInputConnection(cylinder.GetOutputPort())
+        placed.SetTransform(transform)
+        triangles = vtk.vtkTriangleFilter()
+        triangles.SetInputConnection(placed.GetOutputPort())
+        triangles.Update()
+        out = vtk.vtkPolyData()
+        out.DeepCopy(triangles.GetOutput())
+        return out
+
+    def _osteotomy_pin_tracts(self):
+        """Pins of the osteotomy guides (set on the reduction guide) in the AS-SCANNED pose:
+        [(cylinder, segment, label)] and the moved segment - or ([], None) without pins / correction."""
+        try:
+            reduced, _rejected = self._reduction_marked_pins()
+        except Exception:
+            logging.exception("Doggybone: pin tracts (continuing without)")
+            return [], None
+        M, moved = self._correction_state()
+        if M is None or not reduced:
+            return [], None
+        Minv = np.linalg.inv(M)
+        bone = self._get_bone_polydata()
+        if bone is None or bone.GetNumberOfPoints() == 0:
+            return [], None
+        obb = self._pin_obb_tree(bone)
+        gap = float(self.guide_gap.value)
+        tracts = []
+        for pin in reduced:
+            entry, axis = np.asarray(pin["entry"], float), np.asarray(pin["axis"], float)
+            if pin["segment"] == moved:
+                entry = (Minv @ np.append(entry, 1.0))[:3]
+                axis = guide_logic.unit(Minv[:3, :3] @ axis)
+            planned = guide_logic.plan_pin(obb, entry, axis, pin["diameter"], gap)
+            if "error" in planned:
+                continue
+            radius = 0.5 * (float(pin["diameter"]) + self.PIN_TRACT_CLEARANCE)
+            tracts.append((self._tract_cylinder(planned["entry"], planned["far"], planned["axis"], radius),
+                           pin["segment"], pin.get("label", "")))
+        return tracts, moved
+
+    def _trochlea_pin_tracts(self):
+        """Fixation pins (+ MaMaMia pin) of a built trochlea guide of the current side: [(cylinder, label)]."""
+        if self.osteotomy_bone.currentText != getattr(self, "SULCUS_BONE", "Femur") or not hasattr(self, "_trochlea_axis"):
+            return []
+        saved = getattr(self, "_guide_mode", "saw")
+        self._guide_mode = "trochlea"
+        try:
+            if self._guide_body_node("trochlea") is None:
+                return []
+            gap = float(self.guide_gap.value)
+            pins, _note = self._plan_trochlea_pins(self._get_bone_polydata(), gap)
+        except Exception:
+            logging.exception("Doggybone: trochlea pin tracts (continuing without)")
+            return []
+        finally:
+            self._guide_mode = saved
+        return [(self._tract_cylinder(p["entry"], p["far"], p["axis"],
+                                      0.5 * (float(p["diameter"]) + self.PIN_TRACT_CLEARANCE)), p.get("label", ""))
+                for p in pins]
+
     def _correction_state(self):
         """(4x4 correction incl. fine shift, moved segment) or (None, None)."""
         side = self.osteotomy_side.currentText.lower()
@@ -1228,20 +1316,19 @@ class PinsMixin:
         if not hasattr(self, "_guide_nodes_of_mode"):
             return
         mode = getattr(self, "_guide_mode", "saw")
-        other = "saw" if mode == "reduction" else "reduction"
-        for name in self._guide_nodes_of_mode(other):
+        for name in [n for other in self._other_guide_modes(mode) for n in self._guide_nodes_of_mode(other)]:
             node = slicer.mrmlScene.GetFirstNodeByName(name)
             if node is not None and node.GetDisplayNode() is not None:
                 node.GetDisplayNode().SetVisibility(False)
 
     GUIDE_STATE_MARKERS = ("\n\u2022 ", "\nPin spacing", "\n\u2713 Pin spacing", "\nGUIDES OUTDATED",
                            "\n\u2713 Both guides")
-    GUIDE_LINE_NAMES = {"reduction": "Reduction guide", "saw": "Saw guide (cutting)"}
+    GUIDE_LINE_NAMES = {"reduction": "Reduction guide", "saw": "Saw guide (cutting)", "trochlea": "Trochlea guide"}
 
     def _guide_body_node(self, mode):
         bone = self.osteotomy_bone.currentText
         tag = self._bone_tag(bone)
-        node = slicer.mrmlScene.GetFirstNodeByName("Doggybone guide body" + tag + (" (reduction)" if mode == "reduction" else ""))
+        node = slicer.mrmlScene.GetFirstNodeByName("Doggybone guide body" + tag + self.GUIDE_MODE_SUFFIX.get(mode, ""))
         if node is None or node.GetPolyData() is None or node.GetPolyData().GetNumberOfPoints() == 0:
             return None
         return node
@@ -1263,6 +1350,10 @@ class PinsMixin:
                 found.append("chain")
             elif re.search(r"ring", text, re.IGNORECASE):
                 found.append("ring")
+        elif mode == "trochlea":
+            grab(r"Trochlea guide \(([^)]*)\)", "{0}")
+            grab(r"(\d+) fixation pin", "{0} fixation pins")
+            grab(r"wall ([\d.]+) mm", "wall {0} mm")
         else:
             grab(r"Saw slots ([\d.]+) mm", "slots {0} mm")
             grab(r"(\d+) proximal, (\d+) distal(?: \(incl\. (\d+) empty shortening)?",
@@ -1293,14 +1384,14 @@ class PinsMixin:
         rebuild it then; the footprint has to be painted again."""
         if mode == "reduction" and self._reduction_is_bar():
             return False
-        name = "Doggybone guide bone surface" + self._bone_tag() + (" (reduction)" if mode == "reduction" else "")
+        name = "Doggybone guide bone surface" + self._bone_tag() + self.GUIDE_MODE_SUFFIX.get(mode, "")
         node = slicer.mrmlScene.GetFirstNodeByName(name)
         return node is None or node.GetPolyData() is None or node.GetPolyData().GetNumberOfPoints() == 0
 
     def _guide_lines(self, states):
         """One line per guide: state + key values (+ its own problems from the last build)."""
         lines = []
-        for mode in ("reduction", "saw"):
+        for mode in [m for m in self.GUIDE_MODES if m in states]:
             name = self.GUIDE_LINE_NAMES[mode]
             node = self._guide_body_node(mode)
             if states.get(mode) == "missing" or node is None:
@@ -1392,8 +1483,9 @@ class PinsMixin:
         bone = self.osteotomy_bone.currentText
         tag = self._bone_tag(bone)
         states = {}
-        for mode, name in (("reduction", "Doggybone guide body" + tag + " (reduction)"),
-                           ("saw", "Doggybone guide body" + tag)):
+        # the trochlea guide stands alone: in its mode only its own state, the osteotomy guides otherwise
+        modes = ("trochlea",) if self._guide_mode_is_trochlea() else ("reduction", "saw")
+        for mode, name in ((m, "Doggybone guide body" + tag + self.GUIDE_MODE_SUFFIX[m]) for m in modes):
             node = slicer.mrmlScene.GetFirstNodeByName(name)
             if node is None or node.GetPolyData() is None or node.GetPolyData().GetNumberOfPoints() == 0:
                 states[mode] = "missing"
@@ -1418,9 +1510,22 @@ class PinsMixin:
         if not hasattr(self, "_guide_changed_parts") or not hasattr(self, "guide_status"):
             return
         states = self._guide_states()
-        labels = {"reduction": "reduction guide", "saw": "saw guide"}
-        stale = [labels[m] for m in ("reduction", "saw") if states[m] == "outdated"]
+        labels = {"reduction": "reduction guide", "saw": "saw guide", "trochlea": "trochlea guide"}
+        stale = [labels[m] for m in self.GUIDE_MODES if states.get(m) == "outdated"]
         text = self._strip_guide_state_note(getattr(self.guide_status, "full_text", self.guide_status.text))
+        if self._guide_mode_is_trochlea():
+            text += "\n" + "\n".join(self._guide_lines(states))
+            if stale:
+                self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
+                self.guide_status.setText(text + "\nGUIDES OUTDATED: extrude the trochlea guide again "
+                                                 "(export blocked until then)")
+            elif states.get("trochlea") == "current":
+                self.guide_status.setStyleSheet(STATUS_OK_STYLE)
+                self.guide_status.setText(text + "\n\u2713 Trochlea guide up to date - ready to export")
+            else:
+                self.guide_status.setStyleSheet("")
+                self.guide_status.setText(text)
+            return
         spacing_ok, spacing_text = self._pin_spacing_report() if self._guide_mode_is_reduction() or \
             states.get("reduction") != "missing" else (None, "")
         text += "\n" + "\n".join(self._guide_lines(states))
@@ -1972,6 +2077,9 @@ class PinsMixin:
     def _toggle_pin(self, hit):
         if self._guide_mode_is_reduction():
             self._toggle_reduction_pin(hit)
+            return
+        if self._guide_mode_is_trochlea():
+            self._toggle_trochlea_pin(hit)
             return
         node = slicer.mrmlScene.GetFirstNodeByName(self.GUIDE_PINS_NAME)
         if node is None:

@@ -26,12 +26,23 @@ class GuideEditMixin:
         (one bone per limb keeps the plain names, e.g. femur plain, tibia ' tibia')."""
         return self._bone_config(bone).node_tag
 
-    def _mode_name(self, base):
-        base = base + self._bone_tag()
-        return base if getattr(self, "_guide_mode", "saw") == "saw" else base + " (reduction)"
+    GUIDE_MODES = ("reduction", "saw", "trochlea")
+    GUIDE_MODE_SUFFIX = {"saw": "", "reduction": " (reduction)", "trochlea": " (trochlea)"}
+
+    def _mode_name(self, base, mode=None):
+        mode = mode or getattr(self, "_guide_mode", "saw")
+        return base + self._bone_tag() + self.GUIDE_MODE_SUFFIX.get(mode, "")
 
     def _guide_mode_is_reduction(self):
         return getattr(self, "_guide_mode", "saw") == "reduction"
+
+    def _guide_mode_is_trochlea(self):
+        """Third guide: trochlear guide on the femur as it is (PGR cut or MaMaMia pin) - no osteotomy."""
+        return getattr(self, "_guide_mode", "saw") == "trochlea"
+
+    def _other_guide_modes(self, mode=None):
+        mode = mode or getattr(self, "_guide_mode", "saw")
+        return [m for m in self.GUIDE_MODES if m != mode]
 
     GUIDE_MESH_NAME = property(lambda self: self._mode_name("Doggybone guide bone surface"))
     GUIDE_FOOTPRINT_NAME = property(lambda self: self._mode_name("Doggybone guide footprint"))
@@ -49,7 +60,8 @@ class GuideEditMixin:
         ml = np.asarray(ml, dtype=float)
         ml = guide_logic.unit(ml - float(np.dot(ml, shaft)) * shaft)
         cranial = guide_logic.unit(np.cross(shaft, ml) if side == "left" else np.cross(ml, shaft))
-        d = {"Cranial": cranial, "Caudal": -cranial, "Lateral": ml, "Medial": -ml}[self.guide_side_selector.currentText]
+        chosen = "Cranial" if self._guide_mode_is_trochlea() else self.guide_side_selector.currentText
+        d = {"Cranial": cranial, "Caudal": -cranial, "Lateral": ml, "Medial": -ml}[chosen]
         return d, shaft, guide_logic.unit(np.cross(d, shaft)), None
 
     def _guide_mesh_node(self):
@@ -96,7 +108,13 @@ class GuideEditMixin:
         plane_nodes = [slicer.mrmlScene.GetFirstNodeByName(name) for name in
                        (self._plane_node_name(side, bone), self._distal_plane_node_name(side, bone))]
         plane_nodes = [node for node in plane_nodes if node is not None]
-        if not plane_nodes:
+        trochlea_centre = None
+        if self._guide_mode_is_trochlea():
+            trochlea_centre, error = self._trochlea_centre()        # no osteotomy: around the trochlea
+            if error:
+                self.guide_status.setText(f"Trochlea guide: {error}")
+                return
+        elif not plane_nodes:
             self.guide_status.setText("Insert the cutting plane(s) in Osteotomy Planning first.")
             return
         d, shaft, across, error = self._guide_direction_frame(side, bone)
@@ -111,8 +129,11 @@ class GuideEditMixin:
             return
         qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
         try:
-            origins = [np.asarray(self._get_plane_origin_normal(node)[0], dtype=float) for node in plane_nodes]
-            origins = self._guide_mode_plane_origins(plane_nodes, origins)
+            if trochlea_centre is not None:
+                origins = [np.asarray(trochlea_centre, dtype=float)]
+            else:
+                origins = [np.asarray(self._get_plane_origin_normal(node)[0], dtype=float) for node in plane_nodes]
+                origins = self._guide_mode_plane_origins(plane_nodes, origins)
             centre = np.mean(origins, axis=0)
             t_values = [float(np.dot(o - centre, shaft)) for o in origins]
             margin = float(self.guide_footprint_margin.value)
@@ -272,7 +293,7 @@ class GuideEditMixin:
             button.blockSignals(was_blocked)
             slicer.util.warningDisplay(f"Brush / lasso cannot start: {message}", windowTitle="DoggyBone3D")
             return
-        if key == "pins" and not self._guide_mode_is_reduction():
+        if key == "pins" and not self._guide_mode_is_reduction() and not self._guide_mode_is_trochlea():
             button = self._guide_tool_buttons[key]
             was_blocked = button.blockSignals(True)
             button.setChecked(False)
@@ -297,7 +318,10 @@ class GuideEditMixin:
                  "pins": "Pins: click on the guide to mark where a pin should go (click a mark again to remove "
                         "it). Not in the wedge and not in the saw blocks. 'Finish pins' (or Extrude) builds them.",
                  "lasso_add": "Lasso +: draw around the area to colour (only the visible surface is affected).",
-                 "lasso_remove": "Lasso -: draw around the area to uncolour (only the visible surface is affected)."}
+                 "lasso_remove": "Lasso -: draw around the area to uncolour (only the visible surface is affected).",
+                 "trim": "Trim guide: draw around the part of the finished guide to cut away - everything of the "
+                         "guide inside the outline, through its whole depth in the viewing direction, is removed "
+                         "and the guide is rebuilt. 'Undo trim' takes the last cut back."}
         hint = (" Drag on the background to rotate." if key.startswith("brush") or key == "pins"
                 else " The lasso switches off after each stroke (click it again for the next one).")
         self.guide_status.setText(texts[key] + hint + " Shift+drag pans, right button / wheel zooms. "
@@ -500,6 +524,15 @@ class GuideEditMixin:
                     self._bone_lasso_apply(points)
                 qt.QTimer.singleShot(0, self._stop_lasso)
                 return
+            if tool == "trim":
+                points = list(getattr(self, "_guide_lasso_points", []))
+                self._clear_lasso_feedback()
+                self._abort_guide_event(caller, event)
+                button = self._guide_tool_buttons.get(tool)
+                qt.QTimer.singleShot(0, lambda b=button: b.setChecked(False) if b is not None else None)
+                if len(points) >= 3:
+                    qt.QTimer.singleShot(10, lambda p=points: self._guide_add_trim(p))
+                return
             if tool.startswith("lasso"):
                 points = list(getattr(self, "_guide_lasso_points", []))
                 self._clear_lasso_feedback()
@@ -511,6 +544,109 @@ class GuideEditMixin:
                 # One lasso per click: switch the tool off so the view can be rotated/panned again.
                 button = self._guide_tool_buttons.get(tool)
                 qt.QTimer.singleShot(0, lambda b=button: b.setChecked(False) if b is not None else None)
+
+    # --- manual trims of the finished guide ------------------------------------------------------
+    def _guide_trims_node(self, create=False):
+        name = self._mode_name("Doggybone guide trims")
+        node = slicer.mrmlScene.GetFirstNodeByName(name)
+        if node is None and create:
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLModelNode", name)
+            node.CreateDefaultDisplayNodes()
+            node.GetDisplayNode().SetVisibility(False)
+            node.SetAndObservePolyData(self._trims_polydata([]))
+        return node
+
+    @staticmethod
+    def _trims_polydata(trims):
+        """Trims as polydata: one closed polyline per trim (the outline in the focal plane, for display),
+        cell data TrimNormal (view direction) and TrimMatrix (world -> clip of the view), point data
+        TrimNDC (the lasso in normalised device coordinates)."""
+        poly = vtk.vtkPolyData()
+        points, lines = vtk.vtkPoints(), vtk.vtkCellArray()
+        normals = vtk.vtkDoubleArray(); normals.SetName("TrimNormal"); normals.SetNumberOfComponents(3)
+        matrices = vtk.vtkDoubleArray(); matrices.SetName("TrimMatrix"); matrices.SetNumberOfComponents(16)
+        ndc = vtk.vtkDoubleArray(); ndc.SetName("TrimNDC"); ndc.SetNumberOfComponents(2)
+        for trim in trims:
+            cell = vtk.vtkPolyLine()
+            loop = list(trim["loop"])
+            ndc_points = list(trim.get("ndc") if trim.get("ndc") is not None else [(0.0, 0.0)] * len(loop))
+            for p, q in zip(loop, ndc_points):
+                cell.GetPointIds().InsertNextId(points.InsertNextPoint(*[float(v) for v in p]))
+                ndc.InsertNextTuple2(float(q[0]), float(q[1]))
+            lines.InsertNextCell(cell)
+            normals.InsertNextTuple3(*[float(v) for v in trim["normal"]])
+            matrix = trim.get("matrix")
+            matrices.InsertNextTuple(tuple(float(v) for v in (np.asarray(matrix, float).ravel() if matrix is not None
+                                                               else np.full(16, np.nan))))
+        poly.SetPoints(points)
+        poly.SetLines(lines)
+        poly.GetCellData().AddArray(normals)
+        poly.GetCellData().AddArray(matrices)
+        poly.GetPointData().AddArray(ndc)
+        return poly
+
+    def _guide_trims(self):
+        """[{loop, normal, matrix, ndc}] of this guide's manual trims, oldest first."""
+        node = self._guide_trims_node()
+        poly = node.GetPolyData() if node is not None else None
+        if poly is None or poly.GetNumberOfCells() == 0:
+            return []
+        normals = poly.GetCellData().GetArray("TrimNormal")
+        matrices = poly.GetCellData().GetArray("TrimMatrix")
+        ndc = poly.GetPointData().GetArray("TrimNDC")
+        trims = []
+        for c in range(poly.GetNumberOfCells()):
+            ids = poly.GetCell(c).GetPointIds()
+            pid = [ids.GetId(k) for k in range(ids.GetNumberOfIds())]
+            loop = np.array([poly.GetPoint(i) for i in pid], float)
+            if len(loop) < 3 or normals is None:
+                continue
+            matrix = np.array(matrices.GetTuple(c), float) if matrices is not None else None
+            if matrix is not None and not np.all(np.isfinite(matrix)):
+                matrix = None
+            trims.append(dict(loop=loop, normal=np.array(normals.GetTuple3(c), float),
+                              matrix=matrix.reshape(4, 4) if matrix is not None else None,
+                              ndc=np.array([ndc.GetTuple2(i) for i in pid], float) if ndc is not None else None))
+        return trims
+
+    def _guide_add_trim(self, display_points):
+        """Lasso of the trim tool: kept as the view's world -> clip matrix + the lasso in normalised device
+        coordinates (everything that lay inside the outline ON THE SCREEN is cut, at any depth - also in a
+        perspective view), plus its outline in the focal plane for display; then the guide is rebuilt."""
+        renderer = self._guide_renderer()
+        render_window = self._guide_view.renderWindow()
+        width, height = render_window.GetSize()
+        vx0, vy0, vx1, vy1 = renderer.GetViewport()
+        camera = renderer.GetActiveCamera()
+        m = camera.GetCompositeProjectionTransformMatrix(renderer.GetTiledAspectRatio(), -1, 1)
+        matrix = np.array([[m.GetElement(r, c) for c in range(4)] for r in range(4)])
+        ndc = [(2.0 * (x - vx0 * width) / ((vx1 - vx0) * width) - 1.0,
+                2.0 * (y - vy0 * height) / ((vy1 - vy0) * height) - 1.0) for x, y in display_points]
+        renderer.SetWorldPoint(*camera.GetFocalPoint(), 1.0)
+        renderer.WorldToDisplay()
+        depth = renderer.GetDisplayPoint()[2]
+        loop = []
+        for x, y in display_points:
+            renderer.SetDisplayPoint(float(x), float(y), depth)
+            renderer.DisplayToWorld()
+            wx, wy, wz, ww = renderer.GetWorldPoint()
+            loop.append((wx / ww, wy / ww, wz / ww))
+        trims = self._guide_trims() + [dict(loop=np.array(loop), normal=np.array(camera.GetDirectionOfProjection()),
+                                            matrix=matrix, ndc=np.array(ndc))]
+        self._set_guide_trims(trims)
+        self.onExtrudeGuideBody()
+
+    def onUndoGuideTrim(self):
+        trims = self._guide_trims()
+        if not trims:
+            self.guide_status.setText("No trim to undo.")
+            return
+        self._set_guide_trims(trims[:-1])
+        self.onExtrudeGuideBody()
+
+    def _set_guide_trims(self, trims):
+        node = self._guide_trims_node(create=True)
+        node.SetAndObservePolyData(self._trims_polydata(trims))
 
     def _guide_renderer(self):
         return self._guide_view.renderWindow().GetRenderers().GetFirstRenderer()
@@ -690,6 +826,8 @@ class GuideEditMixin:
         node.SetAttribute("Doggybone.GuideSide", self.osteotomy_side.currentText)
         node.SetAttribute("Doggybone.GuideBone", self.osteotomy_bone.currentText)
         node.SetAttribute("Doggybone.GuideMode", getattr(self, "_guide_mode", "saw"))
+        if self._guide_mode_is_trochlea():
+            node.SetAttribute("Doggybone.TrochleaVariant", self._trochlea_variant())
         # fingerprint of everything the guide was built from - the export compares it with the scene
         try:
             node.SetAttribute("Doggybone.PlanSignature", json.dumps(self._guide_plan_signature(
@@ -700,7 +838,7 @@ class GuideEditMixin:
 
     def onGuideDelete(self):
         if not self._guide_mode_is_reduction():
-            for label in ("proximal", "distal"):
+            for label in (("trochlea",) if self._guide_mode_is_trochlea() else ("proximal", "distal")):
                 node = slicer.mrmlScene.GetFirstNodeByName(self._saw_box_gizmo_name(label))
                 if node is not None:
                     slicer.mrmlScene.RemoveNode(node)
@@ -724,8 +862,15 @@ class GuideEditMixin:
         self._pins_dirty = False
         self._set_pin_axes(None)
         self._set_guide_body(None)
+        trims = self._guide_trims_node()
+        if trims is not None:
+            slicer.mrmlScene.RemoveNode(trims)             # the manual trims belonged to this guide
         if self._guide_mode_is_reduction():
             self.guide_status.setText("Reduction guide and its pins deleted. Place the pin rows again.")
+        elif self._guide_mode_is_trochlea():
+            self.guide_status.setText("Trochlea guide, its fixation pins and footprint deleted. Paint again with "
+                                      "Brush + / Lasso +.")
+            return
         else:
             self.guide_status.setText("Footprint and guide body deleted. Paint again with Brush + / Lasso +.")
         if not self._guide_mode_is_reduction():
@@ -765,6 +910,9 @@ class GuideEditMixin:
         button = getattr(self, "place_pin_rows_button", None)
         if button is not None and button.text != "Place pins":
             button.setText("Place pins")          # manual pin placement ended with the tool
+        button = getattr(self, "trochlea_pins_button", None)
+        if button is not None and button.text != "Fixation pins":
+            button.setText("Fixation pins")
         self._restore_guide_hidden()
 
     def _restore_guide_hidden(self):

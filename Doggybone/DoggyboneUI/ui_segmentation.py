@@ -185,6 +185,9 @@ class SegmentationMixin:
         ray = ray / np.linalg.norm(ray)
         qt.QTimer.singleShot(0, lambda h=np.asarray(hit, float), r=ray: self._remove_bone_once(h, r))
 
+    # words for the joint whose head sphere separates the bones (hip joint)
+    HEAD_SPHERE_WORDS = {"head": "femoral head", "other": "pelvis", "bone": "femur", "joint": "hip joint"}
+
     def _femur_head_spheres_and_points(self):
         """([(centre, radius)] of the placed femoral head spheres of both sides,
         [positions of the other placed femur landmarks])."""
@@ -226,8 +229,9 @@ class SegmentationMixin:
             inside = (np.linalg.norm(world - centre, axis=1) <= radius).reshape(kk.shape)
             head[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] |= inside
         if head[seed]:
-            return ("The click lies inside the femoral head sphere - click the pelvis outside the sphere "
-                    "(the head inside the sphere always stays with the femur).")
+            words = self.HEAD_SPHERE_WORDS
+            return (f"The click lies inside the {words['head']} sphere - click the {words['other']} outside the "
+                    f"sphere (the head inside the sphere always stays with the {words['bone']}).")
         labels, _count = ndi.label(mask & ~head)
         label = int(labels[seed])
         if label == 0:
@@ -241,13 +245,15 @@ class SegmentationMixin:
             idx = to_index(point)
             window = tuple(slice(max(0, idx[d] - 2), min(dims[d], idx[d] + 3)) for d in range(3))
             if all(0 <= idx[d] < dims[d] for d in range(3)) and piece[window].any():
-                return ("The femur is still joined to the clicked bone outside the femoral head sphere(s) - "
-                        "nothing removed. Enlarge the head sphere until it encloses the whole head, set the "
-                        "head sphere of the other side too, then click the pelvis again.")
+                words = self.HEAD_SPHERE_WORDS
+                return (f"The {words['bone']} is still joined to the clicked bone outside the {words['head']} "
+                        "sphere(s) - nothing removed. Enlarge the head sphere until it encloses the whole head, set "
+                        f"the head sphere of the other side too, then click the {words['other']} again.")
+        words = self.HEAD_SPHERE_WORDS
         if len(spheres) == 1:
-            return piece, ("hip joint cut along the femoral head sphere - only one sphere set: if the other "
-                           "femur came along, undo and set its head sphere too")
-        return piece, "hip joint cut along the femoral head spheres"
+            return piece, (f"{words['joint']} cut along the {words['head']} sphere - only one sphere set: if the "
+                           f"other {words['bone']} came along, undo and set its head sphere too")
+        return piece, f"{words['joint']} cut along the {words['head']} spheres"
 
     def _remove_bone_once(self, hit, ray):
         # one bone per click: the tool switches itself off again

@@ -74,7 +74,7 @@ class SawMixin:
         node = slicer.mrmlScene.GetFirstNodeByName(self.SAW_PIN_PREVIEW_NAME)
         body = slicer.mrmlScene.GetFirstNodeByName(self.GUIDE_BODY_NAME)
         has_body = body is not None and body.GetPolyData() is not None and body.GetPolyData().GetNumberOfPoints() > 0
-        if self._guide_mode_is_reduction() or has_body:
+        if self._guide_mode_is_reduction() or self._guide_mode_is_trochlea() or has_body:
             if node is not None and node.GetDisplayNode() is not None:
                 node.GetDisplayNode().SetVisibility(False)
             return ""

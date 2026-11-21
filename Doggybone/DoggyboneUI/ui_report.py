@@ -144,7 +144,8 @@ class ReportMixin:
                      f"OUTDATED ({', '.join(changed)} changed)" if changed else "built")
             problems = [p for p in (node.GetAttribute("Doggybone.Problems") or "").split("\n") if p.strip()]
             bounds = node.GetPolyData().GetBounds()
-            guides.append(dict(name="Reduction guide" if mode == "reduction" else "Osteotomy (saw) guide",
+            guides.append(dict(name={"reduction": "Reduction guide", "trochlea": "Trochlea guide"}.get(
+                                   mode, "Osteotomy (saw) guide"),
                                state=state, summary=node.GetAttribute("Doggybone.Summary") or "",
                                problems=problems,
                                size=f"{bounds[1] - bounds[0]:.0f} x {bounds[3] - bounds[2]:.0f} x {bounds[5] - bounds[4]:.0f} mm"))

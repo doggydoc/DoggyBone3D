@@ -1226,8 +1226,12 @@ def reduction_bar(pins, axis, standoff=15.0, bar_diameter=6.0, boss_height=10.0,
     return out, info
 
 
+REDUCTION_WRAP_LIMIT_MM = 3.0      # the reduction guide grips the bone at most this far below a pin's contact
+
+
 def reduction_web(pins, axis, bone_obb, height=15.0, web_width=6.0, wall=2.0, gap=0.15, voxel=0.15, ring=False,
-                  filled=False, contact_only=False, clearance=6.0, web_thickness=5.0, limit_to_contact=True):
+                  filled=False, contact_only=False, clearance=6.0, web_thickness=5.0, limit_to_contact=True,
+                  wrap_limit=REDUCTION_WRAP_LIMIT_MM):
     """Reduction guide seated on the corrected bone: a boss (r_in + wall) around every reduced pin
     and WEBS of width web_width joining the bosses along the minimum spanning tree - both over the
     FULL height: from the bone surface (+gap, patient-specific underside) up to a flat top `height`
@@ -1235,6 +1239,8 @@ def reduction_web(pins, axis, bone_obb, height=15.0, web_width=6.0, wall=2.0, ga
     limit_to_contact: the guide reaches down only to the height of its contact points (the lowest pin entry);
     where the bone falls away below that (flanks, beside the bone) the guide ends at that level instead of
     running down along the bone.
+    wrap_limit: around each pin the guide reaches at most this many mm below that pin's entry into the bone
+    (along the pin axis) - it never grips round the bone flank further than that (None: no limit).
     Signed distance field -> iso-surface (always closed). Returns (polydata, info), or (None, {"error": ...})
     if a pin is tilted more than 60 deg against the axis (the bar would run off to infinity)."""
     from vtk.util.numpy_support import numpy_to_vtk as _n2v
@@ -1348,6 +1354,18 @@ def reduction_web(pins, axis, bone_obb, height=15.0, web_width=6.0, wall=2.0, ga
     floor = float(local[:, 2].min()) + float(gap)
     if limit_to_contact:
         seat = np.maximum(seat, floor)
+    if wrap_limit is not None:
+        # every column: not lower than (entry of the NEAREST pin - wrap_limit) - around a pin on a curved
+        # bone the guide stops wrap_limit mm below the pin's contact point instead of gripping round the flank
+        nearest = np.full(U2.shape, np.inf)
+        level = np.zeros(U2.shape)
+        for i, n in enumerate(base_nodes):
+            d = np.hypot(U2 - n[0], V2 - n[1])
+            closer = d < nearest
+            nearest = np.where(closer, d, nearest)
+            level = np.where(closer, local[i, 2], level)
+        wrap_floor = level + float(gap) - float(wrap_limit)
+        seat = np.maximum(seat, wrap_floor)
     # contact only at the pins: the guide stands on the pin columns only (small cylinders seated on the
     # bone); the columns are joined by flat BEAMS, each beam just `clearance` mm above the highest bone
     # below IT (not the highest bone anywhere) - low guide, free space for the plate and screws
@@ -1368,6 +1386,8 @@ def reduction_web(pins, axis, bone_obb, height=15.0, web_width=6.0, wall=2.0, ga
         web_bottom_field = bone_hi - float(gap) + float(clearance)
         if limit_to_contact:
             web_bottom_field = np.maximum(web_bottom_field, floor)     # webs not below the contact points
+        if wrap_limit is not None:
+            web_bottom_field = np.maximum(web_bottom_field, wrap_floor)   # nor round the bone flank
         # ONE block with a flat top: its underside (the webs) follows the bone `clearance` mm above it,
         # the top is level - `web_thickness` above the highest web underside; the columns reach the bone
         on_webs = footprint_2d(top_nodes, bosses=False) <= voxel
@@ -2637,10 +2657,81 @@ def _bone_fields(bone, R, voxel, i_lo, dims, gap, reach, rim_round, outer_smooth
                 B=vtk_to_numpy(bone_crop.GetPoints().GetData()).astype(float), pits_closed=pits_closed)
 
 
+def trim_mask(shape, origin, voxel, loop_local, normal_local):
+    """Voxels of the grid (shape, origin, voxel; local frame) inside a manual trim: the prism of the closed
+    loop (drawn in the 3D view, points in the local frame) along normal_local (the view direction)."""
+    n = unit(np.asarray(normal_local, float))
+    a = unit(np.cross(n, [1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0]))
+    b = np.cross(n, a)
+    loop = np.asarray(loop_local, float)
+    la, lb = loop @ a, loop @ b
+    lo_a, hi_a, lo_b, hi_b = la.min(), la.max(), lb.min(), lb.max()
+    step = float(voxel) * 0.5
+    ga = np.arange(lo_a, hi_a + step, step)
+    gb = np.arange(lo_b, hi_b + step, step)
+    A, B = np.meshgrid(ga, gb, indexing="ij")
+    raster = points_in_polygon(np.c_[A.ravel(), B.ravel()], np.c_[la, lb]).reshape(A.shape)
+    mask = np.zeros(shape, dtype=bool)
+    xs = (origin[0] + voxel * np.arange(shape[0])).astype(np.float32)
+    ys = (origin[1] + voxel * np.arange(shape[1])).astype(np.float32)
+    zs = (origin[2] + voxel * np.arange(shape[2])).astype(np.float32)
+    Y, Z = np.meshgrid(ys, zs, indexing="ij")
+    for i, x in enumerate(xs):                         # slice by slice: little memory
+        pa = x * a[0] + Y * a[1] + Z * a[2]
+        pb = x * b[0] + Y * b[1] + Z * b[2]
+        ia = np.rint((pa - lo_a) / step).astype(np.int64)
+        ib = np.rint((pb - lo_b) / step).astype(np.int64)
+        ok = (ia >= 0) & (ia < raster.shape[0]) & (ib >= 0) & (ib < raster.shape[1])
+        if ok.any():
+            sl = np.zeros(ok.shape, dtype=bool)
+            sl[ok] = raster[ia[ok], ib[ok]]
+            mask[i] = sl
+    return mask
+
+
+def trim_mask_projective(shape, origin, voxel, R, matrix, polygon_ndc, raster=1024):
+    """Voxels of the grid (local frame R: world -> local rows) inside a manual trim drawn in a (perspective)
+    3D view: projected with the view's world -> clip matrix, inside the lasso polygon (normalised device
+    coordinates) and in front of the camera - exactly what was encircled on the screen, at any depth."""
+    M = np.asarray(matrix, float).reshape(4, 4)
+    T = np.eye(4)
+    T[:3, :3] = np.asarray(R, float).T                 # local -> world
+    MT = M @ T
+    poly = np.asarray(polygon_ndc, float)
+    lo, hi = poly.min(axis=0), poly.max(axis=0)
+    step = float(max(hi - lo)) / raster
+    if step <= 0:
+        return np.zeros(shape, dtype=bool)
+    gx = np.arange(lo[0], hi[0] + step, step)
+    gy = np.arange(lo[1], hi[1] + step, step)
+    A, B = np.meshgrid(gx, gy, indexing="ij")
+    grid = points_in_polygon(np.c_[A.ravel(), B.ravel()], poly).reshape(A.shape)
+    mask = np.zeros(shape, dtype=bool)
+    xs = (origin[0] + voxel * np.arange(shape[0])).astype(np.float64)
+    ys = (origin[1] + voxel * np.arange(shape[1])).astype(np.float64)
+    zs = (origin[2] + voxel * np.arange(shape[2])).astype(np.float64)
+    Y, Z = np.meshgrid(ys, zs, indexing="ij")
+    for i, x in enumerate(xs):
+        cx = MT[0, 0] * x + MT[0, 1] * Y + MT[0, 2] * Z + MT[0, 3]
+        cy = MT[1, 0] * x + MT[1, 1] * Y + MT[1, 2] * Z + MT[1, 3]
+        cw = MT[3, 0] * x + MT[3, 1] * Y + MT[3, 2] * Z + MT[3, 3]
+        front = cw > 1e-9
+        with np.errstate(divide="ignore", invalid="ignore"):
+            nx, ny = cx / cw, cy / cw
+        ia = np.rint((nx - lo[0]) / step)
+        ib = np.rint((ny - lo[1]) / step)
+        ok = front & (ia >= 0) & (ia < grid.shape[0]) & (ib >= 0) & (ib < grid.shape[1])
+        if ok.any():
+            sl = np.zeros(ok.shape, dtype=bool)
+            sl[ok] = grid[ia[ok].astype(np.int64), ib[ok].astype(np.int64)]
+            mask[i] = sl
+    return mask
+
+
 def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=None, block=False,
                    parts=None, bridges=True, bridge_radius=1.75, voxel=None, rim_round=1.0, fillet=1.0,
                    trim_undercut=True, min_feature=0.3, outer_smooth=0.75, pit_close=1.0, sleeves=False,
-                   smooth_surface=True):
+                   smooth_surface=True, trims=(), exact_parts=True):
     """Guide body from the distance field of the bone.
     bone: closed bone surface (whole bone or the fragments); mesh + selected: the painted contact
     region (bool per vertex of the bone-surface ROI mesh); direction: the guide side (insertion
@@ -2813,7 +2904,9 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
             pmask |= _rasterize_shells(p, origin, voxel, dims)      # parts may hold overlapping shells
         # the exact part meshes are part of the guide as well: their voxel copy stays 0.3 mm INSIDE
         # them (otherwise its voxel steps poke through the exact faces as a rough skin)
-        psdf = (ndi.distance_transform_edt(~pmask) - ndi.distance_transform_edt(pmask)) * voxel + 0.3
+        # exact_parts: the exact part meshes are added to the guide afterwards - their voxel copy stays 0.3 mm
+        # inside them; without them (manual trims cut the parts too) the voxel copy IS the part
+        psdf = (ndi.distance_transform_edt(~pmask) - ndi.distance_transform_edt(pmask)) * voxel + (0.3 if exact_parts else 0.0)
         F = _smin(F, psdf.astype(np.float32), fillet)
         keep_across |= pmask
         del psdf, pmask
@@ -2856,6 +2949,17 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
             F[box] = _smin(F[box], f_s, fillet)
             n_sleeves += 1
             del px, py, pz, along, radial, f_s
+    # --- manual trims (lasso in the 3D view): everything of the guide inside them is removed ----------
+    trimmed_manual = 0.0
+    for trim in (trims or []):
+        if isinstance(trim, dict) and trim.get("matrix") is not None:
+            mask = trim_mask_projective(shape, origin, voxel, R, trim["matrix"], trim["ndc"])
+        else:                                   # loop + view direction (parallel prism)
+            loop, normal = (trim["loop"], trim["normal"]) if isinstance(trim, dict) else trim
+            mask = trim_mask(shape, origin, voxel, np.asarray(loop, float) @ R.T, R @ np.asarray(normal, float))
+        trimmed_manual += float(((F < 0) & mask).sum()) * voxel ** 3
+        F = np.where(mask, np.maximum(F, np.float32(voxel)), F).astype(np.float32)
+        del mask
     # --- keep the bone + fit gap, the kerfs / open wedge and the pin bores free --------------------
     F = np.maximum(F, gap - db)
     good = [s for s in (slots or []) if "error" not in s]
@@ -2951,5 +3055,5 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
     result.GetPointData().SetScalars(None)
     return result, dict(volume_mm3=volume, islands_dropped=max(0, n_regions - len(keep_ids)),
                         pieces=len(keep_ids), bridges=len(bars) // 3,
-                        undercut_trimmed_mm3=trimmed, thin_removed_mm3=thin_removed, pits_closed_mm3=pits_closed, sleeves=n_sleeves, open_edges=open_edge_count(result), grid=list(shape),
+                        undercut_trimmed_mm3=trimmed, manual_trimmed_mm3=trimmed_manual, thin_removed_mm3=thin_removed, pits_closed_mm3=pits_closed, sleeves=n_sleeves, open_edges=open_edge_count(result), grid=list(shape),
                         t_distance=round(t_dist, 1), timing=_tm, t_total=round(time.time() - t_start, 1))
