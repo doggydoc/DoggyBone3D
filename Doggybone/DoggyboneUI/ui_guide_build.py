@@ -18,6 +18,11 @@ class GuideBuildMixin:
     # --- extrusion --------------------------------------------------------
     def onExtrudeGuideBody(self):
         self._stop_guide_edit()
+        if self._guide_mode_is_trochlea() and self._trochlea_variant() == "none":
+            self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
+            self.guide_status.setText("Trochlea guide inactive ('None') - choose 'MaMaMia pin' or 'PGR cut' "
+                                      "under 'Trochlea' first.")
+            return
         self._extrude_guide_body()
         self._rebuild_other_guide_if_outdated()
         self._warn_guides_outdated()
@@ -99,7 +104,7 @@ class GuideBuildMixin:
             if mesh_node is not None and not guide_logic.get_selection(mesh_node.GetPolyData()).any():
                 mesh_node = None
         if mesh_node is None:
-            self.guide_status.setText("Paint a footprint first (Brush + / Lasso +).")
+            self.guide_status.setText("Paint a footprint first (Brush +).")
             return
         mesh = mesh_node.GetPolyData()
         external = self._guide_external(mesh)
@@ -137,9 +142,16 @@ class GuideBuildMixin:
                     box.GetDisplayNode().SetVisibility(False)                # MaMaMia: no saw box
             else:
                 slots, slot_notes, pin = self._plan_saw_slots(patch, gap)
-                self._place_saw_box_gizmos(slots)
+                pgr_slots = []
+                if (self.osteotomy_bone.currentText == self.SULCUS_BONE and self._trochlea_variant() == "pgr"
+                        and self._sulcus_diameter() is not None):
+                    # saw guide + 'Trochlea: PGR cut': one more slot in the cut plane of the trochlea
+                    pgr_slots, pgr_notes, _p = self._plan_trochlea_slot(gap)
+                    slot_notes = list(slot_notes) + list(pgr_notes)
+                self._place_saw_box_gizmos(slots + pgr_slots)
             block = (getattr(self, "guide_saw_type", None) is not None
-                     and self.guide_saw_type.currentText == "Block" and not self._guide_mode_is_reduction())
+                     and self.guide_saw_type.currentText == "Block" and not self._guide_mode_is_reduction()
+                     and not self._guide_mode_is_trochlea())
             block_side = None
             if slots and block and len(slots) == 1:
                 # single cut: the plate goes on the side of the cut where most of the guide sits
@@ -147,6 +159,8 @@ class GuideBuildMixin:
                 side_values = (vtk_to_numpy(patch.GetPoints().GetData()).astype(float)
                                - np.asarray(slots[0]["centre"], float)) @ np.asarray(slots[0]["normal"], float)
                 block_side = 1.0 if float(np.count_nonzero(side_values > 0)) >= 0.5 * len(side_values) else -1.0
+            if self._guide_mode_is_reduction() or self._guide_mode_is_trochlea():
+                pgr_slots = []
             if self._guide_mode_is_reduction():
                 pins, pin_note = self._plan_reduction_pins(mesh, gap)
             elif self._guide_mode_is_trochlea():
@@ -155,7 +169,8 @@ class GuideBuildMixin:
                 pins, pin_note = self._plan_pins(slots, mesh, gap)
                 self._store_planned_pins(pins)
                 # sulcus prosthesis pin (femur): one more sleeve + bore in the saw guide
-                sulcus = self._sulcus_pin_plan(gap) if hasattr(self, "_sulcus_pin_plan") else None
+                sulcus = (self._sulcus_pin_plan(gap) if hasattr(self, "_sulcus_pin_plan")
+                          and self._trochlea_variant() == "mamamia" else None)
                 if sulcus is not None:
                     pins = list(pins) + [sulcus]
                     pin_note = ((pin_note + "\n") if pin_note else "") + (
@@ -181,6 +196,9 @@ class GuideBuildMixin:
             else:
                 for slot in slots:
                     parts += guide_logic.saw_block_shells(slot, None, block_side=block_side)
+            for slot in pgr_slots:                        # PGR slot of the trochlea: always a closed slot
+                parts += guide_logic.saw_block_shells(slot, None, block_side=None)
+            slots = list(slots) + list(pgr_slots)
             self._set_pin_axes(guide_logic.pin_axis_polydata(pins) if pins else None)
             side_v = self.osteotomy_side.currentText.lower()
             d_v, _s, _a, frame_error = self._guide_direction_frame(side_v, self.osteotomy_bone.currentText)
@@ -386,6 +404,18 @@ class GuideBuildMixin:
             parts["saw pins"] = digest(markups_text(get("Doggybone guide pins" + tag)))
             parts["saw blocks"] = digest("|".join(markups_text(get(f"Doggybone saw box{tag} {label}"))
                                                   for label in ("proximal", "distal")))
+            # 'Trochlea: MaMaMia pin / PGR cut' in the femoral saw guide (only then - older guides stay valid)
+            gizmo = get(f"Doggybone {side} sulcus pin gizmo")
+            button = getattr(self, "sulcus_pin_button", None)
+            if (gizmo is not None and button is not None and button.checked
+                    and bone == getattr(self, "SULCUS_BONE", "Femur")):
+                origin, axes = [0.0] * 3, [[0.0] * 3 for _ in range(3)]
+                gizmo.GetOriginWorld(origin)
+                gizmo.GetAxesWorld(*axes)
+                parts["trochlea plan"] = digest(
+                    ",".join(f"{v:.2f}" for v in origin + axes[2]) + "|" + self._trochlea_variant() + "|"
+                    + self.guide_sulcus_pin.currentText + f"|{float(self.sulcus_depth.value):.2f}|"
+                    + markups_text(get(f"Doggybone saw box{tag} trochlea")))
         else:
             del parts["planes"]          # the reduction guide follows the correction and its pins
         parts["footprint"] = digest(model_text(get("Doggybone guide footprint" + tag + suffix)))
@@ -692,7 +722,9 @@ class GuideBuildMixin:
                     self.GUIDE_PIN_AXES_NAME, self.GUIDE_PINS_NAME] + (
                         [self.PIN_ROW_HANDLES, self.PIN_GIZMO] if mode == "reduction"
                         else [self._saw_box_gizmo_name("trochlea")] if mode == "trochlea"
-                        else [self._saw_box_gizmo_name("proximal"), self._saw_box_gizmo_name("distal")])
+                        else [self._saw_box_gizmo_name("proximal"), self._saw_box_gizmo_name("distal")]
+                        + ([self._saw_box_gizmo_name("trochlea")]        # saw guide + 'Trochlea: PGR cut'
+                           if hasattr(self, "_trochlea_variant") and self._trochlea_variant() == "pgr" else []))
         finally:
             self._guide_mode = saved
 
@@ -890,9 +922,89 @@ class GuideBuildMixin:
         else:
             param_grid = param_label.parentWidget().layout()
             param_grid.addWidget(field, 0, 1)
-            param_label.setVisible(True)
+            # trochlea guide: no fixation pins - no 'Pin size' (the MaMaMia pin has its own 'Pin Ø')
+            shown = not self._guide_mode_is_trochlea()
+            param_label.setVisible(shown)
             self._reduction_diam_label.setVisible(False)
+            field.setVisible(shown)
+            # trochlea: 'Fit gap' moves to the left into the place of 'Pin size'
+            gap_pair = self._guide_field_labels.get("Fit gap")
+            if gap_pair is not None:
+                gap_label, gap_field = gap_pair
+                column = 2 if shown else 0
+                for widget in (gap_label, gap_field):
+                    param_grid.removeWidget(widget)
+                param_grid.addWidget(gap_label, 0, column)
+                param_grid.addWidget(gap_field, 0, column + 1)
+            return
         field.setVisible(True)
+
+    def _fit_guide_rows(self):
+        """Guide panel: every row block as high as its visible content and the same gap between all rows
+        (as in the other sections) - the panel's form layout squeezed the grids (height-for-width) so
+        that buttons and fields ran into each other."""
+        panel = getattr(self, "_guide_collapsible", None)
+        if panel is None or panel.layout() is None:
+            return
+        outer = panel.layout()
+        forms = [outer.itemAt(i).layout() for i in range(outer.count()) if outer.itemAt(i).layout() is not None]
+        if not forms:
+            return
+        form = forms[0]
+        gap = 3
+        # QFormLayout (Qt 5) still adds its row spacing for hidden rows - with the rows hidden per guide mode
+        # the gaps grew uneven. The gap is the bottom margin of every visible row instead.
+        form.setVerticalSpacing(0)
+        for i in range(form.count()):
+            widget = form.itemAt(i).widget()
+            if isinstance(widget, qt.QSlider):
+                widget.setContentsMargins(0, 0, 0, gap)
+            elif widget is not None and widget.layout() is not None and widget.className() == "QWidget":
+                margins = widget.layout().contentsMargins()
+                widget.layout().setContentsMargins(margins.left(), margins.top(), margins.right(), gap)
+
+        def spacing(layout):
+            if hasattr(layout, "setVerticalSpacing"):
+                layout.setVerticalSpacing(gap)
+            for i in range(layout.count()):
+                child = layout.itemAt(i).layout()
+                if child is not None:
+                    spacing(child)
+        auto_hidden = self.__dict__.setdefault("_guide_auto_hidden", [])
+
+        def has_content(layout):
+            for k in range(layout.count()):
+                item = layout.itemAt(k)
+                if item.widget() is not None and not item.widget().isHidden():
+                    return True
+                if item.layout() is not None and has_content(item.layout()):
+                    return True
+            return False
+        for i in range(form.count()):
+            widget = form.itemAt(i).widget()
+            if widget is None or widget.layout() is None or widget.className() != "QWidget":
+                continue
+            # a block whose fields are all hidden (e.g. the pin bar) is hidden as a whole - no empty row
+            mine = any(widget is other for other in auto_hidden)
+            if widget.isHidden() and not mine:
+                continue                                  # hidden on purpose (mode / bone)
+            if has_content(widget.layout()):
+                if mine:
+                    auto_hidden[:] = [other for other in auto_hidden if other is not widget]
+                    widget.setVisible(True)
+            else:
+                if not mine:
+                    auto_hidden.append(widget)
+                widget.setVisible(False)
+                continue
+            spacing(widget.layout())
+            widget.setMinimumHeight(0)
+            if widget.visible:
+                widget.layout().invalidate()
+                widget.setMinimumHeight(widget.layout().minimumSize().height())
+
+    def _schedule_fit_guide_rows(self):
+        qt.QTimer.singleShot(0, self._fit_guide_rows)
 
     def _update_guide_tool_visibility(self):
         """Pin bar (reduction guide): only what it needs - pin rows, Pins / Pins delete / Delete, pin
@@ -909,6 +1021,8 @@ class GuideBuildMixin:
                 buttons[key].setVisible(full)
         if getattr(self, "_brush_radius_widget", None) is not None:
             self._brush_radius_widget.setVisible(full)
+        if getattr(self, "_brush_size_label", None) is not None:
+            self._brush_size_label.setVisible(full)
         # manual trims: only for guides built from a painted footprint (not the pin bar)
         if "trim" in buttons:
             buttons["trim"].setVisible(full)
@@ -926,7 +1040,7 @@ class GuideBuildMixin:
             # footprint variant: remove only the pins, keep the painted footprint (pin bar: 'Delete')
             self.guide_pins_delete_button.setVisible(reduction and full)
         # trochlea guide: no osteotomy - no shortening holes, no hinge (one cut at most)
-        not_trochlea = ("+Holes P", "+Holes D", "Hinge stop", "Hinge strut")
+        not_trochlea = ("+Holes P", "+Holes D", "Saw guide")   # trochlea: MaMaMia / PGR instead
         for label, (text, field) in getattr(self, "_guide_field_labels", {}).items():
             if label == "Pin size":
                 continue
@@ -951,11 +1065,10 @@ class GuideBuildMixin:
                 "it), then 'Extrude guide'. The saw guide takes these pins over."
                 if self._guide_mode_is_reduction() else
                 "Trochlea guide (femur, no osteotomy): place the pin / cut plane with its gizmo, paint the "
-                "footprint on the trochlea with Brush + / Lasso +, set 2-3 fixation pins ('Fixation pins', "
-                "click on the bone), then 'Extrude guide'."
+                "footprint on the trochlea with Brush +, then 'Extrude guide'."
                 if self._guide_mode_is_trochlea() else
                 "Footprint = coloured area on the bone surface where the guide sits. Paint it by hand "
-                "with Brush + / Lasso + anywhere on the outer bone surface around the osteotomy (rotate "
+                "with Brush + anywhere on the outer bone surface around the osteotomy (rotate "
                 "the view as needed), then 'Extrude guide'.")
         qt.QTimer.singleShot(0, self._relayout_guide_panel)
 
@@ -966,10 +1079,29 @@ class GuideBuildMixin:
         try:
             if box is None or box.layout() is None:
                 return
+            if not getattr(self, "_guide_fit_hooked", False):
+                self._guide_fit_hooked = True
+                box.contentsCollapsed.connect(lambda _c: qt.QTimer.singleShot(0, self._relayout_guide_panel))
+                status = getattr(self, "guide_status", None)
+                if status is not None:
+                    status.on_text_changed = lambda: qt.QTimer.singleShot(0, self._relayout_guide_panel)
+            self._fit_guide_rows()
             for widget in (getattr(self, "reduction_options_widget", None), box):
                 if widget is not None:
                     widget.updateGeometry()
             box.layout().invalidate()
+            # the module panel lays the sections out height-for-width and squeezed this one below its
+            # content (rows ran into each other): its minimum height is its real content height
+            box.setMinimumHeight(0)
+            if not box.collapsed:
+                layout = box.layout()
+                height = box.sizeHint.height()
+                for i in range(layout.count()):
+                    label = layout.itemAt(i).widget()
+                    if isinstance(label, qt.QLabel) and label.wordWrap and label.visible:
+                        # word-wrapped text: its height at the real width, not at its preferred width
+                        height -= max(0, label.sizeHint.height() - label.heightForWidth(max(1, label.width)))
+                box.setMinimumHeight(height)
             box.layout().activate()
         except ValueError:
             pass                            # deferred call after the widget was destroyed (reload / exit)

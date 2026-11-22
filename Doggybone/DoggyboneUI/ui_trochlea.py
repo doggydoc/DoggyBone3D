@@ -4,27 +4,63 @@
 
 """TrochleaGuideMixin: the third guide - a guide on the femur as it is, WITHOUT an osteotomy, for a
 trochlear prosthesis: either the saw slot for the PGR resection or the guide pin of the MaMaMia
-prosthesis (Intrauma).
+prosthesis (Intrauma). The same two variants can be added to the femoral saw guide ('Trochlea' box:
+None / MaMaMia pin / PGR cut).
 
 Both variants use the MaMaMia pin gizmo of SulcusPinMixin (pin perpendicular to the condylar axis,
 shifted in the frontal plane, tilted in the sagittal plane). PGR: the saw slot lies in the cut plane
 of the trochlea - perpendicular to that axis, 'Cut depth' below the pin's entry (the same plane as the
-MaMaMia cutter). MaMaMia: one sleeve over the pin axis. The guide is held by 2-3 fixation pins set by
-click, all parallel to the pin axis so the guide slides off over them. Needs only the femur landmarks
-of the anatomical frame (midpoints 33 % / 50 %, medial / lateral condyle) - no correction planning."""
+MaMaMia cutter). MaMaMia: one sleeve over the pin axis. No fixation pins are set by the user (pins
+already in the scene are still built). Needs only the femur landmarks of the anatomical frame
+(midpoints 33 % / 50 %, medial / lateral condyle) - no correction planning."""
 
 from DoggyboneUI.common import *
 
 
 class TrochleaGuideMixin:
-    TROCHLEA_VARIANT_ITEMS = ("MaMaMia pin", "PGR cut")
+    TROCHLEA_VARIANT_ITEMS = ("MaMaMia pin", "PGR cut")          # trochlea guide
+    SAW_TROCHLEA_ITEMS = ("None", "MaMaMia pin", "PGR cut")        # saw (cutting) guide: + pin sleeve / PGR slot
+
+    def _sync_trochlea_items(self, trochlea):
+        """The 'Trochlea' choice: trochlea guide -> MaMaMia pin / PGR cut; saw guide -> None / MaMaMia pin
+        (the MaMaMia pin sleeve in the femoral saw guide)."""
+        box = getattr(self, "trochlea_variant", None)
+        if box is None:
+            return
+        items = list(self.TROCHLEA_VARIANT_ITEMS if trochlea else self.SAW_TROCHLEA_ITEMS)
+        if [box.itemText(i) for i in range(box.count)] == items:
+            return
+        if trochlea:
+            want = getattr(self, "_trochlea_choice", "MaMaMia pin")
+        else:
+            button = getattr(self, "sulcus_pin_button", None)
+            want = getattr(self, "_saw_trochlea_choice", "MaMaMia pin") \
+                if button is not None and button.checked else "None"
+        box.blockSignals(True)
+        box.clear()
+        box.addItems(items)
+        box.setCurrentText(want)
+        box.blockSignals(False)
 
     def _trochlea_variant(self):
+        """Variant for the CURRENT guide mode. The one 'Trochlea' box shows the saw guide's choice (None /
+        MaMaMia / PGR) or the trochlea guide's (MaMaMia / PGR); a call made for the other mode (e.g. the
+        trochlea pin tracts while the saw guide is shown) reads that mode's remembered choice instead."""
         box = getattr(self, "trochlea_variant", None)
-        return "pgr" if box is not None and box.currentText.startswith("PGR") else "mamamia"
+        text = box.currentText if box is not None else "None"
+        if box is not None:
+            saw_items_shown = box.findText("None") >= 0
+            if getattr(self, "_guide_mode", "saw") == "trochlea" and saw_items_shown:
+                text = getattr(self, "_trochlea_choice", "MaMaMia pin")
+            elif getattr(self, "_guide_mode", "saw") != "trochlea" and not saw_items_shown:
+                button = getattr(self, "sulcus_pin_button", None)
+                text = (getattr(self, "_saw_trochlea_choice", "MaMaMia pin")
+                        if button is not None and button.checked else "None")
+        return "pgr" if text.startswith("PGR") else "mamamia" if text.startswith("MaMaMia") else "none"
 
     def _trochlea_variant_text(self, variant=None):
-        return "PGR cut" if (variant or self._trochlea_variant()) == "pgr" else "MaMaMia pin"
+        variant = variant or self._trochlea_variant()
+        return "PGR cut" if variant == "pgr" else "MaMaMia pin" if variant == "mamamia" else "none"
 
     def _guide_file_suffix(self, node, mode):
         """Last part of the STL file name: red (reduction), cut (saw), pgr / mmm (trochlea guide)."""
@@ -54,7 +90,7 @@ class TrochleaGuideMixin:
     def _trochlea_gizmo(self, create=True):
         side = self._sulcus_side()
         gizmo = slicer.mrmlScene.GetFirstNodeByName(self._sulcus_names(side)[0])
-        if gizmo is None and create and self._guide_mode_is_trochlea():
+        if gizmo is None and create and self._guide_mode_is_trochlea() and self._trochlea_variant() != "none":
             self._on_sulcus_pin_changed()                     # places the pin gizmo on the trochlea
             gizmo = slicer.mrmlScene.GetFirstNodeByName(self._sulcus_names(side)[0])
         return gizmo
@@ -79,16 +115,40 @@ class TrochleaGuideMixin:
         if error:
             return ("Trochlea guide: " + error + " (femur landmarks: the midpoints 33 % / 50 % and the medial / "
                     "lateral condyle - no osteotomy or correction needed).")
+        if self._trochlea_variant() == "none":
+            self._on_sulcus_pin_changed()
+            return ("Trochlea guide: inactive - choose 'MaMaMia pin' or 'PGR cut' under 'Trochlea'.")
         self._trochlea_gizmo()
         self._on_sulcus_pin_changed()
         return ("Trochlea guide (" + self._trochlea_variant_text() + "), on the femur as it is - no osteotomy: "
                 "1. place the pin / cut plane with the gizmo, 2. paint the footprint on the trochlea, "
-                "3. 'Fixation pins' and click 2-3 pins on the bone (outside the resection), 4. 'Extrude guide'.")
+                "3. 'Extrude guide'.")
 
     def _on_trochlea_variant_changed(self):
         if not self._guide_mode_is_trochlea():
+            if getattr(self, "_guide_mode", "saw") == "saw":        # saw guide: None / MaMaMia pin / PGR cut
+                text = self.trochlea_variant.currentText
+                button = getattr(self, "sulcus_pin_button", None)
+                if text != "None":
+                    self._saw_trochlea_choice = text
+                if button is not None:
+                    if button.checked == (text != "None"):
+                        self._on_sulcus_pin_changed()           # MaMaMia <-> PGR: pin / plane / status
+                    else:
+                        button.setChecked(text != "None")        # gizmo + cut plane on / off
+                    self._warn_guides_outdated()
             return
-        self._on_sulcus_pin_changed()                         # cut plane shown for PGR
+        self._trochlea_choice = self.trochlea_variant.currentText
+        if self._trochlea_variant() == "none":
+            self._on_sulcus_pin_changed()                     # removes / hides pin and cut plane
+            if hasattr(self, "_sync_sulcus_visibility"):
+                self._sync_sulcus_visibility()
+            self.guide_status.setText(self._trochlea_start_text())
+            return
+        self._trochlea_gizmo()
+        self._on_sulcus_pin_changed()                         # pin + cut plane
+        if hasattr(self, "_sync_sulcus_visibility"):
+            self._sync_sulcus_visibility()
         self._store_trochlea_plan()
         self._warn_guides_outdated()
 
@@ -210,10 +270,8 @@ class TrochleaGuideMixin:
             node.SetNthControlPointPositionWorld(i, float(mark[0]), float(mark[1]), float(mark[2]))
         capped = guide_logic.cap_pin_lengths(pins) if len(pins) > 1 else []
         lengths = [p["bone_length"] for p in pins]
-        note = (f"{len(pins)} fixation pin(s) Ø {diameter:.1f} mm, parallel to the trochlea pin axis"
+        note = "" if not pins else (f"{len(pins)} fixation pin(s) Ø {diameter:.1f} mm, parallel to the trochlea pin axis"
                 + (f", in bone {min(lengths):.1f}-{max(lengths):.1f} mm" if lengths else "") + ".")
-        if len(pins) < 2:
-            note += "\nWARNING: fewer than 2 fixation pins - 'Fixation pins' and click 2-3 pins on the bone."
         if crossing:
             note += ("\nWARNING: fixation pin(s) " + ", ".join(crossing) + " run through the PGR resection - "
                      "move them outside the cut.")
@@ -230,7 +288,7 @@ class TrochleaGuideMixin:
                 note += (f"\nMaMaMia pin Ø {sulcus['diameter']:.1f} mm: sleeve built in, "
                          f"{sulcus['bone_length']:.1f} mm in bone.")
         self._store_trochlea_plan()
-        return pins, note
+        return pins, note.strip()
 
     def _store_trochlea_plan(self):
         """Variant, pin size and cut depth on the gizmo - part of the guide's plan fingerprint."""

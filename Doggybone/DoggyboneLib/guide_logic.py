@@ -386,6 +386,8 @@ def external_mask(mesh, labelmap, label_value, margin=4.0, seal_iterations=3, sa
     bone = np.zeros(tuple((hi - lo)[::-1]), dtype=bool)       # (k, j, i)
     a = np.maximum(lo, ext_lo)
     b = np.minimum(hi, ext_hi)
+    if not np.all(b > a):
+        return np.zeros(len(P), dtype=bool)          # the mesh lies outside this labelmap - nothing to test
     if np.all(b > a):
         bone[a[2] - lo[2]:b[2] - lo[2], a[1] - lo[1]:b[1] - lo[1], a[0] - lo[0]:b[0] - lo[0]] = \
             full[a[2] - ext[4]:b[2] - ext[4], a[1] - ext[2]:b[1] - ext[2], a[0] - ext[0]:b[0] - ext[0]] == label_value
@@ -2969,17 +2971,23 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
         v = (R @ np.asarray(v, float)).astype(np.float32)
         return (X - C[0]) * v[0] + (Y - C[1]) * v[1] + (Z - C[2]) * v[2]
     half = 0.5 * SLOT_WIDTH
-    if block and len(good) == 2:
+    # the PGR slot of the trochlea (label 'trochlea') is always a plain kerf - the block / open wedge is
+    # made of the two osteotomy cuts only
+    wedge = [s for s in good if s.get("label") != "trochlea"]
+    plain = [s for s in good if s.get("label") == "trochlea"]
+    if block and len(wedge) == 2:
         s_free = None
-        for s in good:
+        for s in wedge:
             side = float(s.get("side") or 1.0)
             term = -half - side * plane_dist(s["centre"], s["normal"])
             s_free = term if s_free is None else np.maximum(s_free, term)
-        uu = plane_dist(good[0]["centre"], good[0]["u"])
-        s_free = np.maximum(s_free, np.maximum(float(good[0]["u0"]) - 0.5 - uu, uu - float(good[0]["u1"]) - 0.5))
+        uu = plane_dist(wedge[0]["centre"], wedge[0]["u"])
+        s_free = np.maximum(s_free, np.maximum(float(wedge[0]["u0"]) - 0.5 - uu, uu - float(wedge[0]["u1"]) - 0.5))
         F = np.maximum(F, -s_free)
     else:
-        for s in good:
+        plain = good
+    if plain:
+        for s in plain:
             uu = plane_dist(s["centre"], s["u"])
             across = np.abs(plane_dist(s["centre"], s["normal"])) - half
             s_free = np.maximum(across, np.maximum(float(s["u0"]) - 0.5 - uu, uu - float(s["u1"]) - 0.5))

@@ -134,6 +134,23 @@ def snap_to_nearest_bone_voxel(position_ras, in_plane_radius_mm=100.0, out_of_pl
     return (result[0], result[1], result[2])
 
 
+
+# --- placement gate: the widget decides when landmarks may be set / moved (measurements section open) ---
+_placement_gate = None
+
+
+def set_placement_gate(gate):
+    """gate: callable -> bool, or None (always allowed)."""
+    global _placement_gate
+    _placement_gate = gate
+
+
+def placement_allowed():
+    try:
+        return True if _placement_gate is None else bool(_placement_gate())
+    except Exception:
+        return True
+
 class SimpleLandmark:
     def __init__(self, name, description="", image_path=""):
         self.name = name
@@ -167,6 +184,10 @@ class SimpleLandmark:
             self._markups_node.SetNthControlPointVisibility(self._id, False)
 
     def start_interaction(self):
+        # landmarks are set / moved only while the module allows it (the measurements section is open)
+        if not placement_allowed():
+            self.stop_interaction()
+            return
         # idempotent: a second start (row change + click on the row) must not add a second set of observers
         self._remove_private_observers()
         if self.placed:

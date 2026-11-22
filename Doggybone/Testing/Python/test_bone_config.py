@@ -28,6 +28,9 @@ def old_tag(bone):
 
 
 def old_signed(bone, value, description):
+    # the measurements give the magnitude with its sign already (Antetorsion +a / Retrotorsion -a):
+    # the description alone decides the sign of the planned rotation
+    value = abs(value)
     if bone == "Femur":
         return value if description == "Antetorsion" else -value
     return value if description.startswith("Internal") else -value

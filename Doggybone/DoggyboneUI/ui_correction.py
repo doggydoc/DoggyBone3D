@@ -1974,6 +1974,22 @@ class CorrectionMixin:
                 self._equalize_compare_split()
             self._apply_compare_views()
 
+    def _sync_compare_with_osteotomy(self, leaving=False):
+        """The two 3D views original | corrected exist only while 'Osteotomy Planning' is open (and the
+        module is shown): closing the section (or leaving the module) turns them off, re-opening the
+        section turns them on again if they were on before."""
+        box = getattr(self, "compare_views_checkbox", None)
+        section = getattr(self, "_osteotomy_collapsible", None)
+        if box is None or section is None:
+            return
+        active = not leaving and not section.collapsed
+        if not active and box.checked:
+            self._compare_wanted = True
+            box.setChecked(False)                    # -> onCompareViewsToggled(False): previous layout back
+        elif active and getattr(self, "_compare_wanted", False) and not box.checked:
+            self._compare_wanted = False
+            box.setChecked(True)
+
     def onCompareViewsToggled(self, on):
         layout_manager = slicer.app.layoutManager()
         side = self.osteotomy_side.currentText.lower()

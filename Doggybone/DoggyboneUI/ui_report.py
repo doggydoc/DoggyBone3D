@@ -159,10 +159,17 @@ class ReportMixin:
                 pins.append((pin.get("label", ""), pin.get("segment", ""), f"{float(pin['diameter']):.1f} mm",
                              f"{length:.1f} mm"))
         except Exception:
-            pass
+            logging.exception("Doggybone: report section skipped")
         try:                                     # sulcus prosthesis pin (femur, saw guide)
             sulcus = self._sulcus_pin_plan(float(self.guide_gap.value)) if hasattr(self, "_sulcus_pin_plan") else None
             info = getattr(self, "_sulcus_report", None) or {}
+            variant = self._trochlea_variant() if hasattr(self, "_trochlea_variant") else "mamamia"
+            if sulcus is not None and variant == "pgr":
+                depth = info.get("cut_depth")
+                pins.append(("S", "PGR trochlear resection: saw slot in the cut plane (_|_ pin axis"
+                             + (f", {depth:.1f} mm below the entry" if depth is not None else "") + ")",
+                             "-", "-"))
+                sulcus = None
             if sulcus is not None:
                 tilt = info.get("tilt")
                 lean = "" if tilt is None else (
@@ -173,7 +180,7 @@ class ReportMixin:
                 pins.append(("S", "MaMaMia trochlear prosthesis (_|_ condylar axis" + lean + cut + ")",
                              f"{float(sulcus['diameter']):.1f} mm", f"{float(sulcus['bone_length']):.1f} mm"))
         except Exception:
-            pass
+            logging.exception("Doggybone: report section skipped")
         return guides, pins
 
     def _report_guide_settings(self):
@@ -206,7 +213,7 @@ class ReportMixin:
                 if measurement is not None and measurement()[0]:
                     return True
             except Exception:
-                pass
+                logging.exception("Doggybone: report row skipped")
         if self._report_preview(side, bone.name) is not None:
             return True
         return any(n.GetAttribute("Doggybone.GuideBone") == bone.name and n.GetAttribute("Doggybone.GuideSide") == side

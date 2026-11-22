@@ -24,21 +24,18 @@ class LimbBarMixin:
 
     # ------------------------------------------------------------------ build
     def _build_limb_bar(self):
-        """Create the bar; call at the very start of setup()."""
-        bar = qt.QWidget()
-        form = qt.QFormLayout(bar)
-        form.setContentsMargins(0, 0, 0, 4)
+        """Create the side / level selectors; call at the very start of setup(). They are placed as the
+        first rows of '3D Segmentation' (_place_limb_bar)."""
         self.limb_side = qt.QComboBox()
         self.limb_side.addItems(["Right", "Left"])
         self.limb_side.setToolTip("Side of the limb - measurements, osteotomy and guides all follow it.")
-        form.addRow("Side:", self.limb_side)
 
         row = qt.QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         self.limb_level_buttons = {}
         self._limb_level_group = qt.QButtonGroup()
         self._limb_level_group.setExclusive(True)
-        for level in list(self.BONES.names) + [OVERVIEW]:
+        for level in list(self.BONES.names):          # the overview is its own section (no level button)
             button = qt.QPushButton(level)
             button.setCheckable(True)
             button.setToolTip("Overview: all measurements, all values, export of all guides." if level == OVERVIEW
@@ -48,9 +45,16 @@ class LimbBarMixin:
             self.limb_level_buttons[level] = button
         level_widget = qt.QWidget()
         level_widget.setLayout(row)
-        form.addRow("Level:", level_widget)
-        self.limb_bar = bar
-        self.layout.addWidget(bar)
+        self._limb_level_widget = level_widget
+
+    def _place_limb_bar(self, form):
+        """Side and level as the first rows of the given form (the '3D Segmentation' section)."""
+        # one row: side selector, then the bone buttons
+        row = self._limb_level_widget.layout()
+        row.insertWidget(0, self.limb_side)
+        for i in range(row.count()):
+            row.setStretch(i, 1)
+        form.addRow("Side / bone", self._limb_level_widget)
 
     def _finish_limb_bar(self):
         """Hide the old selectors, add the overview box and wire everything; call at the end of setup()."""
@@ -68,9 +72,11 @@ class LimbBarMixin:
         if getattr(self, "_measurement_side_label", None) is not None:
             self._measurement_side_label.setVisible(False)
 
-        # overview box (only shown on the Overview level)
+        # overview box: the FIRST section (before '3D Segmentation') - measured values of both bones of the
+        # side and the landmarks each measurement still needs
         box = ctk.ctkCollapsibleButton()
         box.text = "Overview"
+        box.collapsed = True
         box.setStyleSheet("ctkCollapsibleButton { background-color: #2f855a; color: white; font-weight: bold; }")
         layout = qt.QVBoxLayout(box)
         self.overview_values = qt.QLabel("")
@@ -105,7 +111,14 @@ class LimbBarMixin:
         self.overview_status.setWordWrap(True)
         layout.addWidget(self.overview_status)
         self.overview_box = box
-        self.layout.addWidget(box)
+        first = getattr(self, "_segmentation_collapsible", None)
+        index = self.layout.indexOf(first) if first is not None else -1
+        if index >= 0:
+            self.layout.insertWidget(index, box)
+        else:
+            self.layout.addWidget(box)
+        box.connect('contentsCollapsed(bool)', lambda collapsed: None if collapsed else self._refresh_overview())
+        self.layout.addStretch(1)          # all sections at the top, the free space below them
 
         # start from the current state of the (hidden) selectors
         side = self.osteotomy_side.currentText if getattr(self, "osteotomy_side", None) is not None else "Right"
@@ -139,8 +152,7 @@ class LimbBarMixin:
             box = getattr(self, name, None)
             if box is not None and box.currentText != side:
                 box.setCurrentText(side)
-        if self.current_limb_level() == OVERVIEW:
-            self._refresh_overview()
+        self._refresh_overview()
 
     def _on_combined_toggled(self, checked):
         if not hasattr(self, "show_combined_correction"):
@@ -174,8 +186,8 @@ class LimbBarMixin:
             box = getattr(self, name, None)
             if box is not None:
                 box.setVisible(not overview)
-        if getattr(self, "overview_box", None) is not None:
-            self.overview_box.setVisible(overview)
+        if overview and getattr(self, "overview_box", None) is not None:
+            self.overview_box.collapsed = False               # the Overview level opens the overview section
         names = None if overview else self.BONES.get(level).measurements
         for panel in (getattr(self, "left_panel", None), getattr(self, "right_panel", None)):
             if panel is not None and hasattr(panel, "set_visible_measurements"):
@@ -220,14 +232,18 @@ class LimbBarMixin:
 
     # ------------------------------------------------------------------ overview
     def _refresh_overview(self):
+        """Both bones of the side: every measurement with its value, or the landmarks it still needs."""
         if getattr(self, "overview_values", None) is None:
             return
+        box = getattr(self, "overview_box", None)
+        if box is not None and box.collapsed:
+            return                                            # refreshed when it is opened
         side = self.limb_side.currentText
         panel = self._panel_for_side(side)
         deg = "\N{DEGREE SIGN}"
         rows, seen = [], set()
         for bone in self.BONES:
-            rows.append(f"<tr><td colspan='2'><b>{bone.name}</b></td></tr>")
+            bone_rows, done, total = [], 0, 0
             for name in bone.measurements:
                 if name in seen:
                     continue                                  # shared measurement: listed once
@@ -235,13 +251,26 @@ class LimbBarMixin:
                 measurement = self._get_measurement_by_name(panel, name)
                 if measurement is None:
                     continue
+                total += 1
                 try:
                     ready, value, description = measurement()
                 except Exception:
                     ready, value, description = False, None, ""
                 label = getattr(measurement, "display_name", name)
-                text = f"{value:.1f}{deg} {description}" if ready else "<i>landmarks missing</i>"
-                rows.append(f"<tr><td>{label}</td><td>&nbsp;{text}</td></tr>")
+                if ready:
+                    done += 1
+                    text = f"{value:.1f}{deg} {description}"
+                else:
+                    optional = set(getattr(measurement, "OPTIONAL_LANDMARKS", []) or [])
+                    try:
+                        missing = [l.name for l in measurement.get_landmarks() if not l.placed and l.name not in optional]
+                    except Exception:
+                        missing = []
+                    text = ("<span style='color:#c05621'>missing: " + ", ".join(missing) + "</span>"
+                            if missing else "<span style='color:#c05621'>not measurable</span>")
+                bone_rows.append(f"<tr><td valign='top'>{label}</td><td>&nbsp;{text}</td></tr>")
+            rows.append(f"<tr><td colspan='2'><b>{bone.name}</b> ({done} of {total} measured)</td></tr>")
+            rows += bone_rows
         self.overview_values.setText(f"<p><b>{side} {self.LIMB_LABEL}</b></p><table>" + "".join(rows) + "</table>")
 
     def _on_overview_export(self):

@@ -266,7 +266,7 @@ class GuideEditMixin:
         self.onSuggestGuideFootprint(empty=True)
         self.guide_status.setText("The correction changed since the reduction surface was prepared - it was "
                                   "rebuilt on the fragments in the CURRENT corrected position (old footprint "
-                                  "discarded). Paint again with Brush + / Lasso +.")
+                                  "discarded). Paint again with Brush +.")
         return True
 
     def onGuideToolToggled(self, key, checked):
@@ -869,10 +869,10 @@ class GuideEditMixin:
             self.guide_status.setText("Reduction guide and its pins deleted. Place the pin rows again.")
         elif self._guide_mode_is_trochlea():
             self.guide_status.setText("Trochlea guide, its fixation pins and footprint deleted. Paint again with "
-                                      "Brush + / Lasso +.")
+                                      "Brush +.")
             return
         else:
-            self.guide_status.setText("Footprint and guide body deleted. Paint again with Brush + / Lasso +.")
+            self.guide_status.setText("Footprint and guide body deleted. Paint again with Brush +.")
         if not self._guide_mode_is_reduction():
             self._show_saw_pin_preview()
 

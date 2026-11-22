@@ -42,7 +42,9 @@ def _section_segments(polydata, point, normal):
     if out is None or out.GetNumberOfPoints() < 2 or out.GetNumberOfLines() == 0:
         return None
     P = vtk_to_numpy(out.GetPoints().GetData()).astype(float)
-    lines = vtk_to_numpy(out.GetLines().GetData())
+    legacy = vtk.vtkIdTypeArray()
+    out.GetLines().ExportLegacyFormat(legacy)            # GetData() is deprecated since VTK 9.6
+    lines = vtk_to_numpy(legacy)
     # cutter output: [2, i, j, 2, i, j, ...]
     if len(lines) % 3 == 0 and np.all(lines[0::3] == 2):
         pairs = np.stack([lines[1::3], lines[2::3]], axis=1)

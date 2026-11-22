@@ -223,6 +223,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         #####################
         # Automatic Segmentation
         segmentation_collapsible_button = ctk.ctkCollapsibleButton()
+        self._segmentation_collapsible = segmentation_collapsible_button     # the overview goes before it
         segmentation_collapsible_button.text = "3D Segmentation"
         # Its size hint must not set the module panel's width: the embedded segment editor asks for
         # ~520 px, Slicer then makes the panel ~580 px wide, and with the three slice views the main
@@ -234,6 +235,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self.layout.addWidget(segmentation_collapsible_button)
         segmentation_form_layout = qt.QFormLayout(segmentation_collapsible_button)
         segmentation_form_layout.setRowWrapPolicy(qt.QFormLayout.WrapLongRows)
+        self._place_limb_bar(segmentation_form_layout)          # side and level: first rows of the section
         # patient (kept in the scene); the number is printed on the guides and used in file names
         self.patient_name = qt.QLineEdit()
         self.patient_name.setPlaceholderText("name")
@@ -323,12 +325,11 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self.delete_cleanup_button.clicked.connect(self.onDeleteSegmentationEdits)
         lasso_row = qt.QHBoxLayout()
         lasso_row.setContentsMargins(0, 0, 0, 0)
+        lasso_row.addWidget(self.lasso_button, 1)            # 'Erase outside' first
         lasso_row.addWidget(self.erase_inside_button, 1)
-        lasso_row.addWidget(self.lasso_button, 1)
         lasso_row.addWidget(self.delete_cleanup_button, 1)
         lasso_row_widget = qt.QWidget()
         lasso_row_widget.setLayout(lasso_row)
-        segmentation_form_layout.addRow("Clean-up", lasso_row_widget)
 
         self.island_min_size = qt.QSpinBox()
         self.island_min_size.setRange(1, 100000000)
@@ -357,10 +358,12 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             "the whole separate piece; thin partial-volume bridges to the femur are broken. Click the button "
             "again to stop. 'Delete' undoes all clean-up edits.")
         self.remove_bone_button.toggled.connect(self.onRemoveBoneToggled)
-        segmentation_form_layout.addRow("Separate bones", self.remove_bone_button)
         islands_row_widget = qt.QWidget()
         islands_row_widget.setLayout(islands_row)
-        segmentation_form_layout.addRow("Small islands", islands_row_widget)
+        # 'Clean-up', directly under it the islands tools (no label of their own), then 'Separate bones'
+        segmentation_form_layout.addRow("Clean-up", lasso_row_widget)
+        segmentation_form_layout.addRow("", islands_row_widget)
+        segmentation_form_layout.addRow("", self.remove_bone_button)
         self.export_bone_button = qt.QPushButton("Export bone STL...")
         self.export_bone_button.setToolTip(
             "Save the segmented bone (as shown, after the clean-up) as a binary STL in mm - e.g. to print "
@@ -413,6 +416,11 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         # landmarks are placed on the ORIGINAL bone only: opening the measurements shows the original dataset
         measurements_collapsible_button.connect(
             'contentsCollapsed(bool)', lambda collapsed: None if collapsed else self._on_measurements_opened())
+        # landmarks can be set / moved ONLY while this section is open
+        self._placement_gate = lambda: not measurements_collapsible_button.collapsed
+        landmark_logic.set_placement_gate(self._placement_gate)       # set again in enter(): one gate per module
+        measurements_collapsible_button.connect(
+            'contentsCollapsed(bool)', lambda collapsed: self._sync_landmark_placement())
         measurements_layout = qt.QVBoxLayout(measurements_collapsible_button)
 
         self.side_selector = qt.QComboBox()
@@ -511,6 +519,9 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         osteotomy_collapsible_button.connect('contentsCollapsed(bool)',
                                              lambda collapsed: None if collapsed else self._on_planning_section_opened(
                                                  self._on_osteotomy_panel_opened))
+        # the two 3D views original | corrected only while the osteotomy planning is open
+        osteotomy_collapsible_button.connect('contentsCollapsed(bool)',
+                                             lambda collapsed: self._sync_compare_with_osteotomy())
         osteotomy_collapsible_button.text = "Osteotomy Planning"
         osteotomy_collapsible_button.setStyleSheet(
             "ctkCollapsibleButton { background-color: #c05621; color: white; font-weight: bold; }")
@@ -801,7 +812,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         guide_layout = qt.QVBoxLayout(guide_collapsible_button)
         guide_info_label = qt.QLabel(
             "Footprint = coloured area on the bone surface where the guide sits. Paint it by hand "
-            "with Brush + / Lasso + anywhere on the outer bone surface around the osteotomy (rotate "
+            "with Brush + anywhere on the outer bone surface around the osteotomy (rotate "
             "the view as needed), then extrude it into the guide body.")
         guide_info_label.setWordWrap(True)
         guide_layout.addWidget(guide_info_label)
@@ -826,7 +837,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self.guide_mode_trochlea = qt.QRadioButton("3. Trochlea")
         self.guide_mode_trochlea.setToolTip(
             "Femur only, WITHOUT an osteotomy: guide on the bone as it is for a trochlear prosthesis - the saw "
-            "slot of the PGR resection or the guide pin of the MaMaMia prosthesis, held by fixation pins. "
+            "slot of the PGR resection or the guide pin of the MaMaMia prosthesis. "
             "Needs only the femur landmarks of the anatomical frame, no correction planning.")
         self._guide_mode_group.addButton(self.guide_mode_saw)
         self._guide_mode_group.addButton(self.guide_mode_reduction)
@@ -1082,17 +1093,18 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         tools_row.setContentsMargins(0, 0, 0, 0)
         tools_row.setHorizontalSpacing(4)
         tools_row.setVerticalSpacing(2)
-        tools_row.setColumnStretch(0, 1)          # two equal columns
-        tools_row.setColumnStretch(1, 1)
-        tool_positions = {"brush_add": (0, 0), "brush_remove": (0, 1), "lasso_add": (1, 0),
-                          "lasso_remove": (1, 1), "pins": (3, 0)}
+        # one row: 'Brush' | Brush + | Brush - | size ; below: Delete | Pins delete
+        tools_row.setColumnStretch(1, 1)          # three equal field columns after the label
+        tools_row.setColumnStretch(2, 1)
+        tools_row.setColumnStretch(3, 1)
+        self._brush_size_label = qt.QLabel("Brush")
+        tools_row.addWidget(self._brush_size_label, 0, 0)
+        tool_positions = {"brush_add": (0, 1), "brush_remove": (0, 2), "pins": (3, 1)}   # no lasso tools
         for key, label, tip in (("brush_add", "Brush +", "Colour the surface under the mouse (drag)."),
                                 ("brush_remove", "Brush -", "Uncolour the surface under the mouse (drag)."),
                                 ("pins", "Edit pins", "Pins on the corrected bone: click on the bone to add a pin (parallel "
                                  "to the others), click a pin to delete it, Cmd/Ctrl + click a pin to move it with the "
                                  "gizmo. The saw guide takes the pins over, pre-angled."),
-                                ("lasso_add", "Lasso +", "Draw around the area to colour (visible surface only)."),
-                                ("lasso_remove", "Lasso -", "Draw around the area to uncolour (visible surface only)."),
                                 ("trim", "Trim guide", "Cut the finished guide by hand: draw around the part to remove "
                                  "(lasso in the 3D view) - everything of the guide inside it, through its whole depth in "
                                  "the viewing direction, is cut away and the guide rebuilt. The cuts are kept with the "
@@ -1111,28 +1123,21 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self.guide_delete_button = qt.QPushButton("Delete")
         self.guide_delete_button.setToolTip(
             "Delete the whole footprint and the guide body - then paint again "
-            "or by painting with Brush + / Lasso +.")
+            "or by painting with Brush +.")
         self.guide_delete_button.clicked.connect(self.onGuideDelete)
         self.guide_delete_button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-        # row 3: brush radius (under 'Lasso +') and 'Delete' next to it
+        # brush radius in the brush row (after 'Brush -'); 'Delete' in the row below
         self.guide_brush_radius = spin(0.5, 15.0, 3.0, 0.5, " mm", "Brush radius.")
         self.guide_brush_radius.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-        brush_radius_layout = qt.QHBoxLayout()
-        brush_radius_layout.setContentsMargins(0, 0, 0, 0)
-        brush_radius_layout.setSpacing(6)
-        self._brush_size_label = qt.QLabel("Brush size")
-        brush_radius_layout.addWidget(self._brush_size_label)
-        brush_radius_layout.addWidget(self.guide_brush_radius, 1)
-        self._brush_radius_widget = qt.QWidget()
-        self._brush_radius_widget.setLayout(brush_radius_layout)
-        self._brush_radius_widget.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
-        tools_row.addWidget(self._brush_radius_widget, 2, 0)
-        tools_row.addWidget(self.guide_delete_button, 2, 1)
+        self._brush_radius_widget = self.guide_brush_radius
+        tools_row.addWidget(self.guide_brush_radius, 0, 3)
+        tools_row.addWidget(self.guide_delete_button, 1, 1)        # row 1: Delete (painted footprint) | Pins delete
+        self._guide_tools_grid = tools_row
         self.guide_pins_delete_button = qt.QPushButton("Pins delete")
         self.guide_pins_delete_button.setToolTip("Remove all pin marks, sleeves and bores (the guide is rebuilt without pins).")
         self.guide_pins_delete_button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
         self.guide_pins_delete_button.clicked.connect(self.onDeletePins)
-        tools_row.addWidget(self.guide_pins_delete_button, 3, 0)
+        tools_row.addWidget(self.guide_pins_delete_button, 1, 2)
         self.guide_undo_trim_button = qt.QPushButton("Undo trim")
         self.guide_undo_trim_button.setToolTip("Take the last manual cut of this guide back (the guide is rebuilt).")
         self.guide_undo_trim_button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
@@ -1191,29 +1196,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         guide_fields.append(("Box wall", self.guide_box_wall))
         guide_fields.append(("+Holes P", self.shortening_holes_proximal))
         guide_fields.append(("+Holes D", self.shortening_holes_distal))
-        self.guide_bridge_size = spin(2.0, 6.0, 3.0, 0.5, " mm",
-                                      "Corner bridges: size of the closed ends of the saw slots (mm along the "
-                                      "slot). Larger = stiffer saw block: the block grows sideways by the same "
-                                      "amount, and every mm above 3 mm also makes the walls on both sides of "
-                                      "the slot 1 mm thicker (wider frame). The slot itself always reaches "
-                                      "1 mm beyond the bone.",
-                                      decimals=1)
-        self.guide_bridge_size.valueChanged.connect(lambda _v: self._on_bridge_size_changed())
-        guide_fields.append(("Corner bridges", self.guide_bridge_size))
-        self.guide_hinge_stop = spin(0.0, 5.0, 0.0, 0.5, " mm",
-                                     "Closing wedge - hinge stop: both slots end this far before the hinge (where "
-                                     "the two cutting planes meet); beyond that the saw block stays solid. The frame "
-                                     "is then closed at the hinge side and the blade cannot cut through the hinge. "
-                                     "0 = off (slots over the whole bone, as before).", decimals=1)
-        self.guide_hinge_stop.setSpecialValueText("off")
-        self.guide_hinge_stop.valueChanged.connect(lambda _v: self._refresh_guide_body_if_present())
-        guide_fields.append(("Hinge stop", self.guide_hinge_stop))
-        self.guide_hinge_strut = combo(["Off", "Break-off strut"], "Off",
-                                       "Closing wedge: a flat bridge (3 x 2 mm) across both kerfs at the hinge, on two "
-                                       "round posts (2 mm thick, 2 mm high) standing on the proximal and distal wall of "
-                                       "the saw block - it stiffens the frame while the guide is placed and pinned; "
-                                       "break it off with pliers before sawing.")
-        guide_fields.append(("Hinge strut", self.guide_hinge_strut))
+        # corner bridges (3 mm, guide_logic.BRIDGE_WIDTH), hinge stop and hinge strut (off) are fixed - no fields
         self.guide_saw_type = combo(["Slot", "Block"], "Slot",
                                     "Slot: the blade runs in a closed slot (guided on both sides).\n"
                                     "Block: no slot - the guide ends exactly at the cutting plane and the blade "
@@ -1240,14 +1223,18 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
                 continue
             text = qt.QLabel(label)
             self._guide_field_labels[label] = (text, field)
-            fields_grid.addWidget(text, row, 2 * col)
+            target = fields_grid
+            if label == "Saw guide":                   # own row under the brush tools: Saw guide | type
+                target = self._guide_tools_grid
+                row, col = 2, 0
+            target.addWidget(text, row, 2 * col)
             field.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
             field.setMinimumWidth(60)
             field.setMinimumHeight(self._reduction_row_height)     # same row height as the buttons
             if isinstance(field, qt.QComboBox):
                 field.setSizeAdjustPolicy(qt.QComboBox.AdjustToMinimumContentsLengthWithIcon)
                 field.setMinimumContentsLength(4)
-            fields_grid.addWidget(field, row, 2 * col + 1)
+            target.addWidget(field, row, 2 * col + 1)
         fields_grid.setColumnStretch(1, 1)
         fields_grid.setColumnStretch(3, 1)
         # one label width for both grids (reduction block above, parameters here): the fields of both
@@ -1271,10 +1258,6 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             "condyles, drilled cranial -> caudal. Built in with 'Extrude guide'.")
         self.guide_sulcus_pin = combo(list(self.SULCUS_DIAMETERS), "1.6 mm",
                                       "Diameter of the MaMaMia guide pin - the same sizes as the fixation pins.")
-        self.sulcus_plane_checkbox = qt.QCheckBox("Show cut plane")
-        self.sulcus_plane_checkbox.setToolTip(
-            "Shows the cut plane of the trochlea: perpendicular to the pin (the cutter runs over the pin), "
-            "'Cut depth' below the pin's entry into the bone.")
         self.sulcus_depth = spin(0.0, 10.0, 2.0, 0.25, " mm",
                                  "Depth of the trochlear cut below the pin's entry into the bone, along the pin.",
                                  decimals=2)
@@ -1283,12 +1266,13 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         sulcus_grid.setHorizontalSpacing(6)
         sulcus_grid.setVerticalSpacing(4)
         sulcus_pin_label, sulcus_depth_label = qt.QLabel("Pin \u00d8"), qt.QLabel("Cut depth")
-        for widget in (self.sulcus_pin_button, self.guide_sulcus_pin, self.sulcus_plane_checkbox, self.sulcus_depth):
+        for widget in (self.sulcus_pin_button, self.guide_sulcus_pin, self.sulcus_depth):
             widget.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
             widget.setMinimumWidth(60)
             widget.setMinimumHeight(self._reduction_row_height)
         # trochlea guide (3rd guide): variant and fixation pins in place of the 'MaMaMia prosthesis' switch
-        self.trochlea_variant = combo(list(self.TROCHLEA_VARIANT_ITEMS), "MaMaMia pin",
+        self.trochlea_variant = combo(list(self.SAW_TROCHLEA_ITEMS), "None",
+                                      "Saw guide: 'None' or 'MaMaMia pin' (pin sleeve built into the femoral saw guide). "
                                       "Trochlea guide: 'MaMaMia pin' = sleeve over the pin axis for the MaMaMia "
                                       "cutter; 'PGR cut' = saw slot in the cut plane of the trochlea (perpendicular "
                                       "to the pin axis, 'Cut depth' below the pin entry).")
@@ -1301,9 +1285,13 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             widget.setMinimumWidth(60)
             widget.setMinimumHeight(self._reduction_row_height)
         sulcus_grid.addWidget(self.sulcus_pin_button, 0, 0, 1, 2)
-        sulcus_grid.addWidget(self.trochlea_variant, 0, 0, 1, 2)
-        sulcus_grid.addWidget(self.sulcus_plane_checkbox, 0, 2, 1, 2)
-        sulcus_grid.addWidget(self.trochlea_pins_button, 2, 0, 1, 4)
+        self.sulcus_pin_button.setVisible(False)      # internal state - set via 'Trochlea: None / MaMaMia pin'
+        # trochlea variant behind 'Saw guide' in its row: Saw guide | type | Trochlea | variant
+        self._trochlea_variant_label = qt.QLabel("Trochlea")
+        self._trochlea_variant_label.setVisible(False)
+        self._guide_tools_grid.addWidget(self._trochlea_variant_label, 2, 2, qt.Qt.AlignRight | qt.Qt.AlignVCenter)
+        self._guide_tools_grid.addWidget(self.trochlea_variant, 2, 3)
+        # no 'Fixation pins' button: the trochlea guide is built without fixation pins
         sulcus_grid.addWidget(sulcus_pin_label, 1, 0)
         sulcus_grid.addWidget(self.guide_sulcus_pin, 1, 1)
         sulcus_grid.addWidget(sulcus_depth_label, 1, 2)
@@ -1318,7 +1306,6 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self._sulcus_widget = sulcus_widget                 # saw guide (femur) only
         self.sulcus_pin_button.toggled.connect(lambda _on: self._on_sulcus_pin_changed())
         self.guide_sulcus_pin.currentIndexChanged.connect(lambda _i: self._on_sulcus_pin_changed())
-        self.sulcus_plane_checkbox.toggled.connect(lambda _on: self._on_sulcus_pin_changed())
         self.sulcus_depth.valueChanged.connect(lambda _v: self._on_sulcus_pin_changed())
         self.trochlea_variant.currentIndexChanged.connect(lambda _i: self._on_trochlea_variant_changed())
         self.trochlea_pins_button.clicked.connect(self.onTrochleaPins)
@@ -1355,6 +1342,14 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             "above; needs the correction preview. Femur with 'MaMaMia prosthesis' on: the external disc of the "
             "sulcus (the shown cut plane, 'Cut depth' below the pin entry) is cut off the model.")
         self.export_corrected_bone_button.clicked.connect(lambda: self.onExportCorrectedBoneStl(self.guide_status))
+        # the three export buttons in the grey of the guide section header
+        for button in (self.guide_export_button, self.guide_export_bone_button, self.export_corrected_bone_button):
+            button.setStyleSheet(
+                "QPushButton { background-color: #718096; color: white; border: 1px solid #5a677d; "
+                "border-radius: 4px; padding: 3px 6px; }"
+                "QPushButton:hover { background-color: #8492a8; }"
+                "QPushButton:pressed { background-color: #5a677d; }"
+                "QPushButton:disabled { background-color: #b9c0cb; color: #eef0f3; }")
         extrude_row = qt.QGridLayout()
         extrude_row.setContentsMargins(0, 0, 0, 0)
         extrude_row.setHorizontalSpacing(6)
@@ -1696,6 +1691,21 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
                 lambda caller, event, panel=panel: self._schedule_point_removed(panel))))
             observed.add(node.GetID())
 
+    def _sync_landmark_placement(self):
+        """Measurements section closed: the current landmark stops (no place mode, points locked);
+        opened: the current landmark of the active measurement can be set / moved again."""
+        panel = self._current_panel() if hasattr(self, "_current_panel") else None
+        current = panel.measurement_stack.currentWidget() if panel is not None else None
+        if current is None:
+            return
+        landmark_widget = current.landmark_stack.currentWidget()
+        if landmark_widget is None:
+            return
+        if self._measurements_collapsible.collapsed:
+            landmark_widget.landmark.stop_interaction()
+        elif getattr(current, "enabled", False):
+            current._resume_current_landmark()
+
     def _on_measurements_opened(self):
         """Measuring and planning exclude each other: the measurements work on the ORIGINAL dataset, so
         the osteotomy / guide sections close and every preview is hidden."""
@@ -1782,6 +1792,10 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
                 self._update_laterality_status()
             except Exception:
                 logging.exception("Doggybone: side check failed (continuing)")
+            try:
+                self._refresh_overview()                  # only while the overview section is open
+            except Exception:
+                logging.exception("Doggybone: overview refresh failed (continuing)")
         qt.QTimer.singleShot(300, run)
 
     def _on_scene_reset(self, caller=None, event=None):
@@ -1950,12 +1964,15 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             qt.QTimer.singleShot(0, self._reload_and_enter)
             return
         self._register_lib_providers()
+        if getattr(self, "_placement_gate", None) is not None:
+            landmark_logic.set_placement_gate(self._placement_gate)   # this module's measurements section decides
         self._current_panel().activate()
         self._schedule_condyle_circles()
         self._schedule_waist()
         self._ensure_landmark_observers()        # a new case / new landmark node is observed too
         self._schedule_values_refresh()          # current values / calculated corrections up to date
         self._install_pin_picker()               # reduction guide: click a pin to select / move it
+        self._sync_compare_with_osteotomy()      # compare views back if they were on and the osteotomy is open
         # The embedded clean-up editor observes the views while this module is shown, so its
         # effects also work when picked directly from its own effect buttons.
         editor = getattr(self, "_cleanup_editor_widget", None)
@@ -1970,6 +1987,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self._stop_guide_edit()
         self._remove_pin_picker()
         self._stop_remove_bone()
+        self._sync_compare_with_osteotomy(leaving=True)     # no two-view layout outside the module
         editor = getattr(self, "_cleanup_editor_widget", None)
         if editor is not None:
             editor.setActiveEffect(None)
@@ -3131,6 +3149,7 @@ class MeasurementsPanel(qt.QWidget):
         "femur head": (0.9, 0.2, 0.2),
         "medial femur condyle": (0.2, 0.6, 0.9),
         "lateral femur condyle": (0.2, 0.8, 0.4),
+        "humeral head": (0.9, 0.25, 0.2),            # fore limb: reddish like the femur head
     }
 
     def _sphere_node_name(self, label):

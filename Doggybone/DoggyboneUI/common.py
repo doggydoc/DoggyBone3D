@@ -162,3 +162,6 @@ class StatusLabel(qt.QLabel):
         qt.QLabel.setText(self, shown)
         qt.QLabel.setStyleSheet(self, style)
         self._explicit = None
+        callback = getattr(self, "on_text_changed", None)
+        if callback is not None:
+            callback()                   # e.g. lay the section out again for the new height

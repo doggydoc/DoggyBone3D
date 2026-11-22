@@ -185,7 +185,7 @@ class SegmentationMixin:
         ray = ray / np.linalg.norm(ray)
         qt.QTimer.singleShot(0, lambda h=np.asarray(hit, float), r=ray: self._remove_bone_once(h, r))
 
-    # words for the joint whose head sphere separates the bones (hip joint)
+    # words for the joint whose head sphere separates the bones (hind limb: hip; fore limb: shoulder)
     HEAD_SPHERE_WORDS = {"head": "femoral head", "other": "pelvis", "bone": "femur", "joint": "hip joint"}
 
     def _femur_head_spheres_and_points(self):
