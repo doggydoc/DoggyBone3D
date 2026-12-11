@@ -18,6 +18,11 @@ class GuideBuildMixin:
     # --- extrusion --------------------------------------------------------
     def onExtrudeGuideBody(self):
         self._stop_guide_edit()
+        if self._guide_mode_is_trochlea() and hasattr(self, "_trochlea_beta_enabled") \
+                and not self._trochlea_beta_enabled() and self._trochlea_with_osteotomy():
+            self.guide_status.setText("Trochlea: pin planning only - with the osteotomy the MaMaMia pin is built "
+                                      "into the saw guide.")
+            return
         if self._guide_mode_is_trochlea() and self._trochlea_variant() == "none":
             self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
             self.guide_status.setText("Trochlea guide inactive ('None') - choose 'MaMaMia pin' or 'PGR cut' "
@@ -128,6 +133,7 @@ class GuideBuildMixin:
         try:
             gap = float(self.guide_gap.value)
             thickness = float(self.guide_thickness.value)
+            cut_faces = []                                 # open cutting faces (PGR of the trochlea guide)
             guide_logic.configure_slots(
                 blade_thickness=float(self.guide_blade.currentText.split()[0]),
                 block_height=float(self.guide_block_height.currentText.split()[0]),
@@ -135,11 +141,18 @@ class GuideBuildMixin:
             if self._guide_mode_is_reduction():
                 slots, slot_notes, pin = [], [], ""          # no saw slots on the reduction guide
             elif self._guide_mode_is_trochlea():
-                slots, slot_notes, pin = self._plan_trochlea_slot(gap)      # PGR: one slot in the cut plane
-                self._place_saw_box_gizmos(slots)
+                # PGR: no slot - the guide ends flush in the cut plane (open face for the saw blade, lateral)
+                slots, slot_notes, pin = [], [], ""
+                if self._trochlea_variant() == "pgr":
+                    plane = self._trochlea_pgr_plane(gap)
+                    if plane is None:
+                        slot_notes = ["WARNING: PGR - no cut plane (femur landmarks / trochlea pin missing)"]
+                    else:
+                        cut_faces = [(plane[0], plane[1])]
+                        slot_notes = ["PGR: guide face flush in the cut plane (saw blade rests on it, no slot)"]
                 box = slicer.mrmlScene.GetFirstNodeByName(self._saw_box_gizmo_name("trochlea"))
-                if not slots and box is not None and box.GetDisplayNode() is not None:
-                    box.GetDisplayNode().SetVisibility(False)                # MaMaMia: no saw box
+                if box is not None and box.GetDisplayNode() is not None:
+                    box.GetDisplayNode().SetVisibility(False)                # no saw box in the trochlea guide
             else:
                 slots, slot_notes, pin = self._plan_saw_slots(patch, gap)
                 pgr_slots = []
@@ -176,6 +189,14 @@ class GuideBuildMixin:
                     pin_note = ((pin_note + "\n") if pin_note else "") + (
                         f"MaMaMia pin \u00d8 {sulcus['diameter']:.1f} mm: sleeve built in, "
                         f"{sulcus['bone_length']:.1f} mm in bone.")
+                # slot guide with two cuts: one pin hole (no sleeve) into the wedge - holds the middle piece
+                if len(slots) == 2 and not block:
+                    wedge_pin, wedge_note = self._plan_wedge_pin(slots, pins, gap)
+                    if wedge_pin is not None:
+                        pins = list(pins) + [wedge_pin]
+                    pin_note = ((pin_note + "\n") if pin_note else "") + wedge_note
+                else:
+                    self._set_wedge_pin_marker(None)              # no wedge (one cut / block): no W
             # saw block(s): exact meshes, fused into the volume body and kept as they are
             parts = []
             if len(slots) == 2:
@@ -212,7 +233,7 @@ class GuideBuildMixin:
                     bone_v, mesh, selection, d_v, gap, thickness, slots=slots, pins=pins, block=block,
                     parts=parts, bridges=False, trim_undercut=True, rim_round=self.GUIDE_RIM_ROUND,
                     min_feature=self.GUIDE_MIN_FEATURE, outer_smooth=self.GUIDE_OUTER_SMOOTH, sleeves=True,
-                    trims=trims, exact_parts=not trims)
+                    trims=trims, exact_parts=not trims, cut_faces=cut_faces)
             if body is None:
                 self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
                 self.guide_status.setText("Volume guide: " + str(volume_info.get("error", "failed")))
@@ -382,6 +403,12 @@ class GuideBuildMixin:
                 gizmo.GetAxesWorld(*axes)
                 plan_text = (",".join(f"{v:.2f}" for v in origin + axes[2]) + "|"
                              + (gizmo.GetAttribute("Doggybone.TrochleaPlan") or ""))
+            pgr = get(f"Doggybone {side} PGR cut plane")
+            if pgr is not None:
+                c_, n_ = [0.0] * 3, [0.0] * 3
+                pgr.GetCenterWorld(c_)
+                pgr.GetNormalWorld(n_)
+                plan_text += "|pgr " + ",".join(f"{v:.2f}" for v in c_ + n_)
             parts["trochlea plan"] = digest(plan_text)
             parts["trochlea pins"] = digest(markups_text(get("Doggybone guide pins" + tag + suffix)))
             parts["saw blocks"] = digest(markups_text(get(f"Doggybone saw box{tag} trochlea")))
@@ -415,7 +442,8 @@ class GuideBuildMixin:
                 parts["trochlea plan"] = digest(
                     ",".join(f"{v:.2f}" for v in origin + axes[2]) + "|" + self._trochlea_variant() + "|"
                     + self.guide_sulcus_pin.currentText + f"|{float(self.sulcus_depth.value):.2f}|"
-                    + markups_text(get(f"Doggybone saw box{tag} trochlea")))
+                    + markups_text(get(f"Doggybone saw box{tag} trochlea"))
+                    + "|" + plane_text(get(f"Doggybone {side} PGR cut plane")))
         else:
             del parts["planes"]          # the reduction guide follows the correction and its pins
         parts["footprint"] = digest(model_text(get("Doggybone guide footprint" + tag + suffix)))
@@ -714,6 +742,157 @@ class GuideBuildMixin:
                 f"{new}: " + ("its guide is shown." if body is not None else
                               f"no guide yet - the {others} guides are kept (hidden)."))
 
+    WEDGE_PIN_MARGIN = 0.5       # mm bone left between the wedge pin and each kerf
+
+    def _plan_wedge_pin(self, slots, pins, gap):
+        """Pin hole (bore only, no sleeve) through the middle piece of a two-slot saw guide into the bone
+        wedge between the cuts: same diameter as the other pins, parallel to both cut planes. It
+        must lie completely in the wedge (pin radius + half kerf + WEDGE_PIN_MARGIN from both cutting
+        planes over its whole length in the bone) - otherwise it is left out (wedge too small).
+        'Wedge pin' field: Auto = position searched automatically; Manual = through the point 'W' that
+        the user moved (warning if it comes too close to a kerf); Off = no wedge pin.
+        -> (pin or None, note)"""
+        mode = self._wedge_pin_mode()
+        if mode == "Off":
+            self._set_wedge_pin_marker(None)
+            return None, "Wedge pin: off."
+        side = self.osteotomy_side.currentText.lower()
+        direction, _shaft, _across, error = self._guide_direction_frame(side, self.osteotomy_bone.currentText)
+        if error:
+            return None, ""
+        good = [s for s in slots if "error" not in s]
+        if len(good) != 2:
+            return None, ""
+        diameter = float(next((p["diameter"] for p in pins if "error" not in p and p.get("diameter")),
+                              self._pin_diameter()))
+        bone = self._get_bone_polydata()
+        if bone is None or bone.GetNumberOfPoints() == 0:
+            return None, ""
+        obb = self._pin_obb_tree(bone)
+        c = [np.asarray(s["centre"], float) for s in good]
+        n = [guide_logic.unit(np.asarray(s["normal"], float)) for s in good]
+        mid = 0.5 * (c[0] + c[1])
+        sides = [np.sign(float(np.dot(mid - c[k], n[k]))) or 1.0 for k in range(2)]
+        # parallel to BOTH cut planes (like the other pins, which are parallel to their own cut): along the
+        # line where the two planes meet, pointing to the guide side. Only if that line runs nearly along
+        # the bone surface: parallel to the master plane instead (guide direction projected into it).
+        hinge = np.cross(n[0], n[1])
+        direction = guide_logic.unit(np.asarray(direction, float))
+        if np.linalg.norm(hinge) > 1e-6 and abs(float(np.dot(guide_logic.unit(hinge), direction))) > 0.5:
+            hinge = guide_logic.unit(hinge)
+            direction = hinge if float(np.dot(hinge, direction)) > 0.0 else -hinge
+        else:
+            master = self.reference_plane_selector.currentText.lower()
+            k = next((i for i, s in enumerate(good) if s.get("label") == master), 0)
+            projected = direction - float(np.dot(direction, n[k])) * n[k]
+            if np.linalg.norm(projected) > 1e-6:
+                direction = guide_logic.unit(projected)
+        need = 0.5 * diameter + 0.5 * guide_logic.SLOT_WIDTH + self.WEDGE_PIN_MARGIN
+        u = guide_logic.unit(np.asarray(good[0]["u"], float) + np.sign(float(np.dot(good[0]["u"], good[1]["u"])) or 1.0)
+                             * np.asarray(good[1]["u"], float))
+        bone_to_kerf = lambda clearance: clearance - 0.5 * diameter - 0.5 * guide_logic.SLOT_WIDTH
+
+        def clearance_of(pin):
+            ends = (np.asarray(pin["entry"], float), np.asarray(pin["far"], float))
+            return min(sides[k] * float(np.dot(e - c[k], n[k])) for k in range(2) for e in ends)
+
+        manual_point = self._wedge_pin_marker_position() if mode == "Manual" else None
+        if manual_point is not None:
+            pin = guide_logic.plan_pin(obb, manual_point, direction, diameter, gap)
+            if "error" in pin:
+                return None, "WARNING: wedge pin W (manual) misses the bone - move the point 'W' onto the wedge."
+            clearance = clearance_of(pin)
+            pin["label"], pin["segment"], pin["no_sleeve"] = "W", "wedge", True
+            self._set_wedge_pin_marker(pin)
+            if clearance < need:
+                return pin, (f"WARNING: wedge pin W (manual) only {max(bone_to_kerf(clearance), 0.0):.1f} mm bone "
+                             f"to the nearest kerf (at least {self.WEDGE_PIN_MARGIN:.1f} mm) - it may run into the "
+                             f"saw cut; move 'W' towards the middle of the wedge.")
+            return pin, (f"Wedge pin W (manual): \u00d8 {diameter:.1f} mm hole without sleeve into the wedge, "
+                         f"{pin['bone_length']:.1f} mm in bone, {bone_to_kerf(clearance):.1f} mm bone to the "
+                         f"nearest kerf.")
+        best, widest = None, None
+        for t in (0.0, -3.0, 3.0, -6.0, 6.0, -9.0, 9.0):
+            pin = guide_logic.plan_pin(obb, mid + t * u, direction, diameter, gap)
+            if "error" in pin:
+                continue
+            ends = (np.asarray(pin["entry"], float), np.asarray(pin["far"], float))
+            clearance = min(sides[k] * float(np.dot(e - c[k], n[k])) for k in range(2) for e in ends)
+            if widest is None or clearance > widest[0]:
+                widest = (clearance, pin)
+            # of the positions that fit the wedge: the longest hold in the bone
+            if clearance >= need and (best is None or pin["bone_length"] > best[1]["bone_length"]):
+                best = (clearance, pin)
+        if best is None:
+            best = widest
+        if best is None or best[0] < need:
+            have = 0.0 if best is None else max(best[0], 0.0)
+            # the point 'W' stays offered (at the best position found) - it can be set by hand ('Manual')
+            self._set_wedge_pin_marker(best[1] if best is not None else None, built=False)
+            return None, (f"Wedge pin: left out - the wedge is too small for a Ø {diameter:.1f} mm pin "
+                          f"({have:.1f} of {need:.1f} mm from the kerfs). Drag 'W' to set it by hand.")
+        pin = best[1]
+        pin["label"], pin["segment"], pin["no_sleeve"] = "W", "wedge", True
+        self._set_wedge_pin_marker(pin)
+        return pin, (f"Wedge pin W: Ø {diameter:.1f} mm hole without sleeve into the wedge, "
+                     f"{pin['bone_length']:.1f} mm in bone, {best[0] - 0.5 * diameter - 0.5 * guide_logic.SLOT_WIDTH:.1f} mm "
+                     f"bone to the nearest kerf.")
+
+    def _wedge_pin_mode(self):
+        box = getattr(self, "guide_wedge_pin", None)
+        return box.currentText if box is not None else "Auto"
+
+    def _wedge_pin_node_name(self):
+        return self._mode_name("Doggybone wedge pin", "saw")
+
+    def _wedge_pin_marker_position(self):
+        node = slicer.mrmlScene.GetFirstNodeByName(self._wedge_pin_node_name())
+        if node is None or node.GetNumberOfControlPoints() == 0:
+            return None
+        return np.array(node.GetNthControlPointPositionWorld(0), float)
+
+    def _set_wedge_pin_marker(self, pin, built=True):
+        """Point 'W' on the guide over the wedge pin - drag it to place the pin by hand (switches the
+        'Wedge pin' field to Manual and rebuilds the guide). pin None: no point."""
+        name = self._wedge_pin_node_name()
+        node = slicer.mrmlScene.GetFirstNodeByName(name)
+        if pin is None:
+            if node is not None:
+                node.RemoveAllControlPoints()
+            return
+        if node is None:
+            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
+            node.CreateDefaultDisplayNodes()
+            display = node.GetDisplayNode()
+            display.SetSelectedColor(1.0, 0.5, 0.1)
+            display.SetColor(1.0, 0.5, 0.1)
+            display.SetGlyphScale(1.8)
+            display.SetTextScale(2.5)
+        # (re)attach the observer to THIS widget (after a module reload the old one is dropped)
+        node.RemoveObservers(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent)
+        node.AddObserver(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent,
+                         lambda _caller, _event: self._on_wedge_pin_moved())
+        node.SetLocked(False)
+        axis = guide_logic.unit(np.asarray(pin["axis"], float))
+        lift = float(self.guide_gap.value) + float(self.guide_thickness.value) + 0.3     # on the guide surface
+        p = np.asarray(pin["entry"], float) + lift * axis
+        wasModifying = node.StartModify()
+        node.RemoveAllControlPoints()
+        index = node.AddControlPointWorld(vtk.vtkVector3d(*p))
+        node.SetNthControlPointLabel(index, "W" if built else "W (not built)")
+        node.EndModify(wasModifying)
+        if node.GetDisplayNode() is not None:
+            node.GetDisplayNode().SetVisibility(True)
+
+    def _on_wedge_pin_moved(self):
+        box = getattr(self, "guide_wedge_pin", None)
+        if box is None:
+            return
+        if box.currentText != "Manual":
+            box.setCurrentText("Manual")                  # the combo signal rebuilds the guide
+        else:
+            self._refresh_guide_body_if_present()
+
     def _guide_nodes_of_mode(self, mode):
         saved = getattr(self, "_guide_mode", "saw")
         self._guide_mode = mode
@@ -721,12 +900,67 @@ class GuideBuildMixin:
             return [self.GUIDE_FOOTPRINT_NAME, self.GUIDE_BODY_NAME,
                     self.GUIDE_PIN_AXES_NAME, self.GUIDE_PINS_NAME] + (
                         [self.PIN_ROW_HANDLES, self.PIN_GIZMO] if mode == "reduction"
-                        else [self._saw_box_gizmo_name("trochlea")] if mode == "trochlea"
-                        else [self._saw_box_gizmo_name("proximal"), self._saw_box_gizmo_name("distal")]
+                        else [] if mode == "trochlea"                    # PGR: open face, no saw box
+                        else [self._saw_box_gizmo_name("proximal"), self._saw_box_gizmo_name("distal"),
+                              self._wedge_pin_node_name()]
                         + ([self._saw_box_gizmo_name("trochlea")]        # saw guide + 'Trochlea: PGR cut'
                            if hasattr(self, "_trochlea_variant") and self._trochlea_variant() == "pgr" else []))
         finally:
             self._guide_mode = saved
+
+    # nodes of the guides themselves (and the gizmos the guide work needs) stay as they are
+    _GUIDE_KEEP = ("Doggybone guide", "saw box", "pin", "sulcus", "trochlea", "fragment", "combined", "reduction",
+                   "label tag", "footprint")
+
+    def _overlay_nodes_for_guides(self):
+        """Measured / corrected landmarks, their spheres, axes and planes (CORA), cross-sections, the
+        osteotomy cutting planes and the fine-shift gizmo - everything of measurement / planning."""
+        nodes = []
+        marker_ids = {getattr(panel, "markup_node_id", None)
+                      for panel in (getattr(self, "left_panel", None), getattr(self, "right_panel", None)) if panel}
+        plane_names = set()
+        for side in ("left", "right"):
+            for bone in [b.name for b in self.BONES]:
+                try:
+                    plane_names.add(self._plane_node_name(side, bone))
+                    plane_names.add(self._distal_plane_node_name(side, bone))
+                    plane_names.update(self._fine_shift_node_names(side, bone))
+                except Exception:
+                    pass
+        for class_name in ("vtkMRMLModelNode", "vtkMRMLMarkupsFiducialNode", "vtkMRMLMarkupsPlaneNode",
+                           "vtkMRMLMarkupsLineNode"):
+            for node in slicer.util.getNodesByClass(class_name):
+                name = node.GetName() or ""
+                if node.GetDisplayNode() is None or not name.startswith("Doggybone"):
+                    continue
+                lower = name.lower()
+                if node.GetID() in marker_ids or name in plane_names:
+                    nodes.append(node)
+                elif any(key in lower for key in self._GUIDE_KEEP):
+                    continue
+                elif (name.endswith(" sphere") or name.endswith(" axis") or " corrected landmarks" in name
+                      or name.startswith("Doggybone cross-section")):
+                    nodes.append(node)
+        return nodes
+
+    def _hide_overlays_for_guides(self, hide):
+        """Guide panel open: hide the planning overlays (their visibility is remembered); closed: restore."""
+        saved = self.__dict__.setdefault("_guide_hidden_overlays", {})
+        try:
+            if hide:
+                for node in self._overlay_nodes_for_guides():
+                    display = node.GetDisplayNode()
+                    if node.GetID() not in saved:
+                        saved[node.GetID()] = bool(display.GetVisibility())
+                    display.SetVisibility(False)
+            else:
+                for node_id, visible in list(saved.items()):
+                    node = slicer.mrmlScene.GetNodeByID(node_id)
+                    if node is not None and node.GetDisplayNode() is not None:
+                        node.GetDisplayNode().SetVisibility(visible)
+                saved.clear()
+        except Exception:
+            logging.exception("Doggybone: guide overlays (continuing)")
 
     def _show_landmark_set(self, side, corrected):
         """Saw guide: measured (preoperative) landmarks, spheres, axes and labels; reduction guide:
@@ -1040,11 +1274,12 @@ class GuideBuildMixin:
             # footprint variant: remove only the pins, keep the painted footprint (pin bar: 'Delete')
             self.guide_pins_delete_button.setVisible(reduction and full)
         # trochlea guide: no osteotomy - no shortening holes, no hinge (one cut at most)
-        not_trochlea = ("+Holes P", "+Holes D", "Saw guide")   # trochlea: MaMaMia / PGR instead
+        not_trochlea = ("+Holes P", "+Holes D", "Saw guide", "Wedge pin")   # trochlea: MaMaMia / PGR instead
         for label, (text, field) in getattr(self, "_guide_field_labels", {}).items():
             if label == "Pin size":
                 continue
-            visible = full and not (self._guide_mode_is_trochlea() and label in not_trochlea)
+            visible = full and not (self._guide_mode_is_trochlea() and label in not_trochlea) \
+                and not (reduction and label == "Wedge pin")
             text.setVisible(visible)
             field.setVisible(visible)
         self._place_diameter_field()
@@ -1101,6 +1336,13 @@ class GuideBuildMixin:
                     if isinstance(label, qt.QLabel) and label.wordWrap and label.visible:
                         # word-wrapped text: its height at the real width, not at its preferred width
                         height -= max(0, label.sizeHint.height() - label.heightForWidth(max(1, label.width)))
+                # the row form itself (word-wrapped status inside): at least its height at its real width -
+                # otherwise its rows are squeezed and overlap (e.g. the last field row and 'Extrude guide')
+                form = next((layout.itemAt(i).layout() for i in range(layout.count())
+                             if layout.itemAt(i).layout() is not None), None)
+                if form is not None and form.hasHeightForWidth() and form.geometry().width() > 0:
+                    height = max(height, form.geometry().y() + form.heightForWidth(form.geometry().width())
+                                 + layout.contentsMargins().bottom())
                 box.setMinimumHeight(height)
             box.layout().activate()
         except ValueError:
@@ -1112,6 +1354,19 @@ class GuideBuildMixin:
         self._on_guide_mode_changed()
         if hasattr(self, "_sync_sulcus_visibility"):
             self._sync_sulcus_visibility()              # MaMaMia pin: saw guide only
+        self._schedule_hide_overlays_for_guides()
+
+    def _schedule_hide_overlays_for_guides(self):
+        """After the other (deferred) updates of a guide-panel change: hide the planning overlays."""
+        def run():
+            try:
+                panel = getattr(self, "_guide_collapsible", None)
+                if panel is not None and not panel.collapsed:
+                    self._hide_overlays_for_guides(True)
+            except ValueError:
+                pass                                    # widget destroyed (reload)
+        for delay in (0, 150, 600):
+            qt.QTimer.singleShot(delay, run)
 
     def _on_guide_mode_changed(self):
         trochlea = getattr(self, "guide_mode_trochlea", None)

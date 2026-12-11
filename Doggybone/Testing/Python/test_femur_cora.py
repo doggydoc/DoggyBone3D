@@ -87,12 +87,38 @@ class FemurCoraTest(unittest.TestCase):
         self.assertNotIn("cora", info)                             # frontal: at the target already
         self.assertAlmostEqual(info["sagittal"], np.degrees(np.arctan(4.0 / 20.0)), places=6)
         self.assertAlmostEqual(info["sagittal_cora_level"], 10.0, places=6)
-        orange = m.get_planes()[ml.PLANE_FEMUR_SAGITTAL][0]
+        self.assertNotIn(ml.PLANE_FEMUR_SAGITTAL, m.get_planes())         # shown by 'Pro/Recurvatum (CORA)'
+        s = ml.FemurSagittalCoraMeasurement()
+        s.side = "left"
+        value, text = s._measure(points, radii)
+        self.assertAlmostEqual(value, info["sagittal"], places=6)
+        self.assertEqual(text, "Procurvatum")
+        self.assertEqual(set(s.get_planes()), {ml.PLANE_FEMUR_SAGITTAL})
+        self.assertIn(ml.FEMUR_CORA_SAGITTAL, s.spheres)
+        orange = s.get_planes()[ml.PLANE_FEMUR_SAGITTAL][0]
         for q in (points["medial femur condyle"], points["lateral femur condyle"], points[ANCHOR], info["sagittal_cora"]):
             self.assertLess(distance_to_plane(orange, q), 1e-6)
         self.assertTrue(any(line.startswith("CORA sagittal (Pro/Recurvatum): 11.3") for line in ml.femur_cora_lines(info)))
         m, _ = self.aldfa(points, radii, side="right")
         self.assertTrue(any(line.startswith("CORA sagittal (Pro/Recurvatum): -11.3") for line in ml.femur_cora_lines(m.cora_info)))
+
+    def test_blue_plane_slid_along_the_condylar_axis(self):
+        points, radii, cora = femur(102.0)
+        m, _ = self.aldfa(points, radii)
+        before = m.cora_info["cora_level"]
+        base = np.array([cora[0] - cora[2] / np.tan(np.radians(94.0)), 0.0, 0.0])   # blue plane through the CORA
+        points[ml.FEMUR_FRONTAL_SHIFT] = base + np.array([0.0, 3.0, -2.0])          # off the axis: projected
+        m, _ = self.aldfa(points, radii)
+        info = m.cora_info
+        np.testing.assert_allclose(info["cora"], cora, atol=1e-6)
+        self.assertAlmostEqual(info["frontal_base_offset"], base[0], places=6)
+        blue = m.get_planes()[ml.PLANE_FEMUR_TARGET][0]
+        self.assertLess(distance_to_plane(blue, base), 1e-6)
+        points[ml.FEMUR_FRONTAL_SHIFT] = base - np.array([4.0, 0.0, 0.0])           # 4 mm further medial
+        m, _ = self.aldfa(points, radii)
+        self.assertGreater(m.cora_info["cora_level"], 30.0)                          # the CORA moves up
+        self.assertTrue(any("'Femur frontal plane point'" in line for line in ml.femur_cora_lines(m.cora_info)))
+        self.assertNotEqual(before, m.cora_info["cora_level"])
 
     def test_coras_lie_on_the_femoral_axis(self):
         points, radii, _cora = femur(100.0, axis_offset=2.0, anchor=(-2.0, 0.0, 18.0) + 3.0 * N)
@@ -103,7 +129,8 @@ class FemurCoraTest(unittest.TestCase):
             q = m.cora_info[key] - p50
             self.assertLess(np.linalg.norm(q - np.dot(q, axis) * axis), 1e-6)
         self.assertIn(ml.FEMUR_CORA, m.spheres)
-        self.assertIn(ml.FEMUR_CORA_SAGITTAL, m.spheres)
+        self.assertNotIn(ml.FEMUR_CORA_SAGITTAL, m.spheres)          # frontal only in 'Varus/Valgus (CORA)'
+        self.assertEqual(set(m.get_planes()), {ml.PLANE_FEMUR_TARGET})
 
     def test_planned_target(self):
         ml.set_aldfa_target_provider(lambda: 96.0)
@@ -121,24 +148,40 @@ class FemurCoraTest(unittest.TestCase):
         self.assertIsNone(m.cora_info)
         self.assertEqual(m.get_planes(), {})
 
-    def test_antetorsion_carries_the_planes(self):
-        points, radii, cora = femur(102.0)
+    def test_aldfa_and_anteversion_without_planes(self):
+        points, radii, _cora = femur(102.0)
         m = ml.AntetorsionMeasurement()
         m.side = "left"
         m._measure(points, radii)
-        np.testing.assert_allclose(m.cora_info["cora"], cora, atol=1e-6)
-        self.assertEqual(set(m.get_planes()), set(ml.PLANES_FEMUR_DISTAL))
-        self.assertTrue(any("CORA sagittal (Pro/Recurvatum):" in line for line in m.result_lines(20.0, "Antetorsion")))
+        self.assertIsNone(m.cora_info)
+        self.assertFalse(hasattr(m, "get_planes") and m.get_planes())
+        lines = m.result_lines(20.0, "Antetorsion")
+        self.assertTrue(lines[0].startswith("aLDFA: 102.00"))
+        self.assertEqual(lines[1], "Anteversion: 20.00\N{DEGREE SIGN}")
+        self.assertEqual(m.display_name, "Varus/Valgus + Anteversion")
+        self.assertIn("retroversion", m.result_lines(-5.0, "Retrotorsion")[1])
 
     def test_registration_and_optional_landmark(self):
         points, radii, _ = femur(102.0)
-        for cls in (ml.VarusValgusFemurMeasurement, ml.AntetorsionMeasurement):
-            m = cls()
-            m.side = "left"
-            m.register_landmarks([Landmark(n, None if n == ANCHOR else points[n]) for n in points])
-            self.assertIn(ANCHOR, [l.name for l in m.landmarks])
-            ready, _value, _text = m()                       # the optional point unplaced: still measured
-            self.assertTrue(ready)
+        everything = [Landmark(n, None if n == ANCHOR else points[n]) for n in points] + [Landmark(ml.FEMUR_FRONTAL_SHIFT)]
+        m = ml.VarusValgusFemurMeasurement()
+        m.side = "left"
+        m.register_landmarks(everything)
+        self.assertIn(ANCHOR, [l.name for l in m.landmarks])
+        self.assertIn(ml.FEMUR_FRONTAL_SHIFT, [l.name for l in m.landmarks])
+        self.assertTrue(m()[0])                              # the optional points unplaced: still measured
+        m = ml.AntetorsionMeasurement()
+        m.side = "left"
+        m.register_landmarks(everything)
+        self.assertNotIn(ANCHOR, [l.name for l in m.landmarks])     # no CORA landmarks
+        self.assertTrue(m()[0])
+        s = ml.FemurSagittalCoraMeasurement()
+        s.side = "left"
+        s.register_landmarks(everything)
+        names = [l.name for l in s.landmarks]
+        self.assertIn(ANCHOR, names)
+        self.assertNotIn(ml.FEMUR_FRONTAL_SHIFT, names)
+        self.assertFalse(s()[0])                             # the metaphysis point is required here
 
     def test_sagittal_value_for_the_planning_and_export(self):
         points, radii, _cora = femur(94.0, axis_offset=2.0, anchor=(0.0, 0.0, 20.0) + 4.0 * N)

@@ -523,6 +523,8 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         osteotomy_collapsible_button.connect('contentsCollapsed(bool)',
                                              lambda collapsed: self._sync_compare_with_osteotomy())
         osteotomy_collapsible_button.text = "Osteotomy Planning"
+        # rows keep their gaps: the section is never squeezed below its content
+        self._osteotomy_fitter = SectionFitter(osteotomy_collapsible_button)
         osteotomy_collapsible_button.setStyleSheet(
             "ctkCollapsibleButton { background-color: #c05621; color: white; font-weight: bold; }")
         osteotomy_collapsible_button.collapsed = True
@@ -809,6 +811,11 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             None if collapsed or getattr(self, "_pin_picker", None) is not None else self._install_pin_picker(),
             None if collapsed else self._on_planning_section_opened(self._show_osteotomy_view),
             self._sync_original_segmentation()))
+        # landmarks, measurement axes / spheres / CORA planes, cross-sections and the osteotomy planes
+        # are not shown while the guides are worked on (restored when the guide panel is closed)
+        guide_collapsible_button.connect('contentsCollapsed(bool)', lambda collapsed: (
+            self._hide_overlays_for_guides(False) if collapsed else self._schedule_hide_overlays_for_guides(),
+            None if collapsed else self._sync_shortening_boxes_from_scene()))
         guide_layout = qt.QVBoxLayout(guide_collapsible_button)
         guide_info_label = qt.QLabel(
             "Footprint = coloured area on the bone surface where the guide sits. Paint it by hand "
@@ -817,6 +824,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         guide_info_label.setWordWrap(True)
         guide_layout.addWidget(guide_info_label)
         self._guide_info_label = guide_info_label           # text follows the guide mode
+        guide_info_label.setVisible(False)                   # no description shown (kept for the mode text)
 
         guide_form = qt.QFormLayout()
         guide_form.setHorizontalSpacing(6)
@@ -933,7 +941,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             "bending. Needs pins that do not all lie in one line.")
         self.pin_row_pattern = qt.QComboBox()
         self.pin_row_pattern.addItems(["Row", "Staggered", "Manual"])
-        self.pin_row_pattern.setCurrentIndex(1)
+        self.pin_row_pattern.setCurrentIndex(0)                 # default: 'Row'
         self.pin_row_pattern.setToolTip(
             "Pin distribution: 'Row' - automatic, all pins on the bone centre line; 'Staggered' - automatic, "
             "pins alternately offset to both sides of the centre (as far as the bone allows, max. 4 mm) - more "
@@ -1202,6 +1210,12 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
                                     "Block: no slot - the guide ends exactly at the cutting plane and the blade "
                                     "runs along its flat face. Closing wedge: the whole wedge between the two "
                                     "faces stays open. Smaller guide, easier to use on small bones.")
+        self.guide_wedge_pin = combo(["Auto", "Manual", "Off"], "Auto",
+                                     "Saw guide with two slots: pin hole (no sleeve) into the bone wedge that holds "
+                                     "the middle piece.\nAuto: position searched automatically (left out if the wedge "
+                                     "is too small).\nManual: drag the orange point 'W' in the 3D view - the pin goes "
+                                     "through it (dragging 'W' switches to Manual by itself).\nOff: no wedge pin.")
+        guide_fields.append(("Wedge pin", self.guide_wedge_pin))
         guide_fields.append(("Saw guide", self.guide_saw_type))
         self.guide_pin = combo(["Auto (bone size)", "1.0 mm", "1.2 mm", "1.6 mm", "1.8 mm", "2.0 mm"], "Auto (bone size)",
                                "Fixation pin diameter. Auto: bone up to 15 mm -> 1.2 mm, larger -> 1.6 mm.\n"
@@ -1294,6 +1308,9 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         # no 'Fixation pins' button: the trochlea guide is built without fixation pins
         sulcus_grid.addWidget(sulcus_pin_label, 1, 0)
         sulcus_grid.addWidget(self.guide_sulcus_pin, 1, 1)
+        # 'Cut depth' sits behind 'Trochlea' (row of the guide tools), placed in _sync_sulcus_visibility
+        self._sulcus_depth_label = sulcus_depth_label
+        self._sulcus_pin_label = sulcus_pin_label           # 'Pin Ø' too: placed with 'Trochlea'
         sulcus_grid.addWidget(sulcus_depth_label, 1, 2)
         sulcus_grid.addWidget(self.sulcus_depth, 1, 3)
         for label in (sulcus_pin_label, sulcus_depth_label):
@@ -1876,6 +1893,9 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
             except Exception:
                 logging.exception(f"Doggybone: clean-up step '{name}' failed (continuing)")
 
+        if getattr(self, "_osteotomy_fitter", None) is not None:
+            step("osteotomy section fitter", self._osteotomy_fitter.stop)
+
         def remove_landmark_observers():
             for node, tag in getattr(self, "_landmark_observers", []):
                 try:
@@ -2048,7 +2068,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         stored = getattr(self, "_targets_per_bone", {}).get("Femur")
         if stored:
             return float(stored[0])
-        default = self.WEDGE_TARGET_DEFAULT.get("Femur")          # fore limb: no femur
+        default = self.WEDGE_TARGET_DEFAULT.get("Femur")
         return float(default) if default is not None else measurement_logic.ALDFA_REFERENCE_DEG
 
     def _rotation_target_default(self, bone):
@@ -2988,6 +3008,8 @@ class MeasurementsPanel(qt.QWidget):
             m.register_landmarks(self.landmarks)
             self.measurement_stack.addWidget(MeasurementWidget(m, self))
             self.measurement_list.addItem(getattr(m, "display_name", m.name))
+            if getattr(m, "merged_into", None):
+                self.measurement_list.setRowHidden(self.measurement_list.count - 1, True)
         
         self.measurement_list.setMaximumHeight(140)
 
@@ -3121,8 +3143,10 @@ class MeasurementsPanel(qt.QWidget):
         panel (the other side's panel must not start placing landmarks)."""
         visible = []
         for i in range(self.measurement_stack.count):
-            name = self.measurement_stack.widget(i).measurement.name
-            hidden = bool(names) and name not in names
+            measurement = self.measurement_stack.widget(i).measurement
+            name = measurement.name
+            # measurements shown inside another one (metatarsal rotation in the tibial torsion) are not listed
+            hidden = (bool(names) and name not in names) or bool(getattr(measurement, "merged_into", None))
             self.measurement_list.setRowHidden(i, hidden)
             if not hidden:
                 visible.append(i)
@@ -3149,7 +3173,6 @@ class MeasurementsPanel(qt.QWidget):
         "femur head": (0.9, 0.2, 0.2),
         "medial femur condyle": (0.2, 0.6, 0.9),
         "lateral femur condyle": (0.2, 0.8, 0.4),
-        "humeral head": (0.9, 0.25, 0.2),            # fore limb: reddish like the femur head
     }
 
     def _sphere_node_name(self, label):
@@ -3265,7 +3288,7 @@ class MeasurementsPanel(qt.QWidget):
         node.GetDisplayNode().SetColor(*color)
         self._show_unless_original_hidden(node)
 
-    PLANE_THICKNESS = 1.5      # mm - planes are drawn as slabs
+    PLANE_THICKNESS = 0.8      # mm - planes are drawn as slabs (thinner: was 1.5)
 
     def show_plane(self, label, corners, color, opacity=0.25):
         """Translucent rectangle (e.g. a frontal plane), kept with the axis nodes (shown / hidden with them)."""
@@ -3310,7 +3333,7 @@ class MeasurementsPanel(qt.QWidget):
         display.SetColor(*color)
         display.SetOpacity(max(opacity, 0.35))
         display.SetVisibility2D(True)
-        display.SetSliceIntersectionThickness(3)
+        display.SetSliceIntersectionThickness(2)
         self._show_unless_original_hidden(node)
 
     def hide_axis(self, label):
@@ -3432,6 +3455,11 @@ class MeasurementWidget(qt.QWidget):
         self.measurement = measurement
         self.dialog = dialog
         self.enabled = False
+        # handle of the blue CORA plane: placed where the plane meets the condylar axis when it is chosen
+        for landmark in measurement.landmarks:
+            if landmark.name == "Femur frontal plane point" and hasattr(landmark, "default_position"):
+                landmark.default_position = (
+                    lambda m=measurement: (m(), (getattr(m, "cora_info", None) or {}).get("frontal_handle"))[1])
 
         self.landmark_stack = qt.QStackedWidget(self)
         self.landmark_list = qt.QListWidget()
@@ -3495,6 +3523,11 @@ class MeasurementWidget(qt.QWidget):
             self.landmark_stack.addWidget(widget_cls(landmark))
             self.landmark_list.addItem(landmark.name)
             landmark.add_change_callback(self.update_measurement)
+        # programs that build on points already placed in another program list only their own ones
+        listed = getattr(self.measurement, "LISTED_LANDMARKS", None)
+        if listed:
+            for row, landmark in enumerate(self.measurement.get_landmarks()):
+                self.landmark_list.setRowHidden(row, landmark.name not in listed)
 
         self.landmark_list.currentRowChanged.connect(self._change_row)
         # Clicking the (already) selected landmark resumes placing / editing it, e.g. after the
@@ -3509,8 +3542,9 @@ class MeasurementWidget(qt.QWidget):
     def enable(self):
         # Auto-select first item
         if self.landmark_list.currentRow == -1 and self.landmark_list.count > 0:
+            first = next((r for r in range(self.landmark_list.count) if not self.landmark_list.isRowHidden(r)), 0)
             # Emit signal currentRowChanged
-            self.landmark_list.setCurrentRow(0)
+            self.landmark_list.setCurrentRow(first)
 
         for landmark in self.measurement.landmarks:
             landmark.show()
@@ -3608,14 +3642,20 @@ class MeasurementWidget(qt.QWidget):
 
     # Internal callbacks
     def _next_row(self):
-        if self.landmark_list.currentRow + 1 < self.landmark_list.count:
+        row = self.landmark_list.currentRow + 1
+        while row < self.landmark_list.count and self.landmark_list.isRowHidden(row):
+            row += 1                                    # hidden rows (points of another program) are skipped
+        if row < self.landmark_list.count:
             # Emit signal currentRowChanged
-            self.landmark_list.setCurrentRow(self.landmark_list.currentRow + 1)
+            self.landmark_list.setCurrentRow(row)
 
     def _prev_row(self):
-        if self.landmark_list.currentRow > 0:
+        row = self.landmark_list.currentRow - 1
+        while row >= 0 and self.landmark_list.isRowHidden(row):
+            row -= 1
+        if row >= 0:
             # Emit signal currentRowChanged
-            self.landmark_list.setCurrentRow(self.landmark_list.currentRow - 1)
+            self.landmark_list.setCurrentRow(row)
 
     def _change_row(self, i):
         old_landmark_widget = self.landmark_stack.currentWidget()

@@ -9,6 +9,7 @@ from DoggyboneLib.measurement_logic import *
 MEASUREMENTS = [
     AntetorsionMeasurement,
     VarusValgusFemurMeasurement,
+    FemurSagittalCoraMeasurement,
     VarusValgusTibiaMeasurement,
     TibialPlateauAngleMeasurement,
     TibiaTorsionMeasurement,

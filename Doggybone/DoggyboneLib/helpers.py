@@ -90,8 +90,7 @@ def fit_circle_3d(points):
     Circle through >= 3 points in 3D (they need not lie exactly in one plane): best plane through
     the points (least squares), points projected into it, algebraic least-squares circle fit there.
     Returns (centre, radius, rms, plane_normal); rms = RMS distance of the points from the circle
-    (in the plane) - the fit quality. Used for the humeral condyle in the sagittal plane
-    (Wood et al. 2014: centre of the best-fitting circle of the condyle).
+    (in the plane) - the fit quality.
     '''
     points = np.asarray(points, dtype=float)
     if len(points) < 3:

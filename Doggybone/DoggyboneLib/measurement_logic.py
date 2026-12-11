@@ -142,12 +142,39 @@ class BaseMeasurement:
         return True, angle, message
 
 class TibiaTorsionMeasurement(BaseMeasurement):
-    AXIS_LABELS = ["Distal cochlear axis", "Proximal tibial condylar axis"]
+    """Tibial torsion (distal cochlear vs. proximal condylar axis), shown together with the
+    tibio-metatarsal rotation (talus-metatarsal axis) once 'Talus centre' and 'Metatarsal centre' are
+    placed - like the antetorsion with the aLDFA. The stand-alone 'Tibial Metatarsal Angle' stays the
+    value the planning reads; it is no longer listed on its own."""
+    AXIS_LABELS = ["Distal cochlear axis", "Proximal tibial condylar axis", "Talus-metatarsal axis"]
+    OPTIONAL_LANDMARKS = ["Talus centre", "Metatarsal centre"]
+    LANDMARK_ORDER = ["proximal tibia midpoint", "distal tibia midpoint", "condylus medialis tibiae",
+                      "condylus lateralis tibiae", "medial cochlea", "lateral cochlea",
+                      "Talus centre", "Metatarsal centre"]
 
     def __init__(self):
         super().__init__('Tibia Torsion')
-    
+        self.display_name = "Tibial torsion + metatarsal rotation"
+        self._tma = None
+
+    def result_lines(self, value, description):
+        lines = [f"Tibial torsion: {value:.2f}\N{DEGREE SIGN} ({description})"]
+        if self._tma is not None:
+            tma_value, tma_description = self._tma
+            lines.append(f"Metatarsal rotation: {tma_value:.2f}\N{DEGREE SIGN} ({tma_description})")
+        else:
+            lines.append("Metatarsal rotation: place 'Talus centre' and 'Metatarsal centre'")
+        return lines
+
     def _measure(self, point_dict, radius_dict):
+        self._tma = None
+        if "Talus centre" in point_dict and "Metatarsal centre" in point_dict:
+            tma = TibialMetatarsalAngleMeasurement()
+            tma.side = self.side
+            self._tma = tma._measure(point_dict, radius_dict)
+            tma_axis = tma.axes.get("Talus-metatarsal axis")
+        else:
+            tma_axis = None
         normal = vector_with_two_points(point_dict["distal tibia midpoint"], point_dict["proximal tibia midpoint"])
         vector_distal = vector_with_two_points(point_dict["medial cochlea"], point_dict["lateral cochlea"])
         vector_proximal = vector_with_two_points(point_dict["condylus medialis tibiae"], point_dict["condylus lateralis tibiae"])
@@ -155,6 +182,8 @@ class TibiaTorsionMeasurement(BaseMeasurement):
             "Distal cochlear axis": (point_dict["medial cochlea"], point_dict["lateral cochlea"]),
             "Proximal tibial condylar axis": (point_dict["condylus medialis tibiae"], point_dict["condylus lateralis tibiae"]),
         }
+        if tma_axis is not None:
+            self.axes["Talus-metatarsal axis"] = tma_axis
         
         vector_distal_proj = project_vector_to_plane_from_normal(normal, vector_distal)
         vector_proximal_proj = project_vector_to_plane_from_normal(normal, vector_proximal)
@@ -367,7 +396,10 @@ class FemorotibialRotationMeasurement(BaseMeasurement):
 # The CORAs are the points where the femoral (shaft) axis 33 % / 50 % pierces the planes: frontal CORA
 # (blue plane) and sagittal CORA (orange plane), both shown on the femoral axis.
 FEMUR_DISTAL_ANCHOR = "Femur distal metaphysis"
-FEMUR_DISTAL_OPTIONAL = [FEMUR_DISTAL_ANCHOR]
+# optional: slides the BLUE plane along the condylar axis - the plane then runs through this point
+# projected onto the condylar axis (same aLDFA target) instead of through the metaphysis point
+FEMUR_FRONTAL_SHIFT = "Femur frontal plane point"
+FEMUR_DISTAL_OPTIONAL = [FEMUR_DISTAL_ANCHOR, FEMUR_FRONTAL_SHIFT]
 FEMUR_CORA = "CORA"
 PLANE_FEMUR_TARGET = "Distal plane at the aLDFA target"
 PLANE_FEMUR_SAGITTAL = "Distal plane condylar axis - metaphysis"
@@ -418,7 +450,7 @@ def _line_intersection_in_plane(p0, p, q0, q, normal):
     return p0 + s * p                                    # the 3D point on the line that projects there
 
 
-def femur_distal_cora(point_dict, medial, lateral, side=None):
+def femur_distal_cora(point_dict, medial, lateral, side=None, frontal_handle=True):
     """Distal planes + CORAs from the metaphysis point, or None if it is not set (see the block comment).
     Returns the planes / CORA markers and the values for the result lines."""
     if FEMUR_DISTAL_ANCHOR not in point_dict:
@@ -448,7 +480,16 @@ def femur_distal_cora(point_dict, medial, lateral, side=None):
     # frontal plane - the femoral axis pierces it at the frontal CORA
     t = np.radians(target)
     u = np.cos(t) * e1 + np.sin(t) * e2
-    cora = _line_intersection_in_plane(p50, p, anchor, u, n) if abs(current - target) >= 0.5 else None
+    if frontal_handle and FEMUR_FRONTAL_SHIFT in point_dict:   # slid along the condylar axis by the point
+        along = float(np.dot(np.asarray(point_dict[FEMUR_FRONTAL_SHIFT], float) - medial, e1))
+        origin_b = medial + along * e1
+        info["frontal_base_offset"] = float(np.dot(origin_b - joint_centre, e1))     # + = lateral
+    else:
+        origin_b = anchor
+    # where the blue plane meets the condylar axis: the start position of its handle ('Femur frontal plane point')
+    info["frontal_handle"] = (origin_b if frontal_handle and FEMUR_FRONTAL_SHIFT in point_dict else
+                              _line_intersection_in_plane(joint_centre, e1, anchor, u, n))
+    cora = _line_intersection_in_plane(p50, p, origin_b, u, n) if abs(current - target) >= 0.5 else None
     top_level = level(p33)
 
     def on_femur(point):                                 # a CORA beyond the knee / the 33 % point is not drawn
@@ -460,9 +501,9 @@ def femur_distal_cora(point_dict, medial, lateral, side=None):
             coras.append(cora)
         else:
             info["cora_outside"] = True
-    reach = float(np.dot(cora - anchor, u)) + 10.0 if cora is not None and on_femur(cora) else 40.0
-    below = max(float(np.dot(anchor - joint_centre, u)), 10.0)
-    planes[PLANE_FEMUR_TARGET] = (rectangle(anchor, u, below, max(reach, 20.0), n, max(0.6 * condyle_width, 8.0)),
+    reach = float(np.dot(cora - origin_b, u)) + 10.0 if cora is not None and on_femur(cora) else 40.0
+    below = max(float(np.dot(origin_b - joint_centre, u)), 10.0)
+    planes[PLANE_FEMUR_TARGET] = (rectangle(origin_b, u, below, max(reach, 20.0), n, max(0.6 * condyle_width, 8.0)),
                                   (0.3, 0.6, 1.0))
     # ORANGE: through the condylar axis and the metaphysis point - its tilt against the femoral axis is the
     # sagittal deviation of the distal end; the femoral axis pierces it at the sagittal CORA
@@ -494,10 +535,25 @@ def femur_distal_cora(point_dict, medial, lateral, side=None):
 
 
 def femur_cora_lines(info):
+    """Frontal and sagittal CORA lines together."""
+    if not info:
+        return femur_frontal_cora_lines(info)
+    return femur_frontal_cora_lines(info) + femur_sagittal_cora_lines(info)
+
+
+def femur_frontal_cora_lines(info):
     if not info:
         return ["Distal planes / CORA: set 'Femur distal metaphysis' (by hand, centre of the metaphysis just proximal "
                 "of the trochlear groove)"]
-    lines = [f"Blue plane: through the metaphysis point at the aLDFA target {info['target']:.1f}° to the condylar axis"]
+    if "frontal_base_offset" in info:
+        offset = info["frontal_base_offset"]
+        where = ("the middle of the condylar axis" if abs(offset) < 0.05 else
+                 f"the condylar axis {abs(offset):.1f} mm {'lateral' if offset > 0 else 'medial'} of its middle")
+        lines = [f"Blue plane: through {where} ('Femur frontal plane point') at the aLDFA target "
+                 f"{info['target']:.1f}° to the condylar axis"]
+    else:
+        lines = [f"Blue plane: through the metaphysis point at the aLDFA target {info['target']:.1f}° to the "
+                 f"condylar axis"]
     # frontal
     if info.get("cora_outside"):
         lines.append(f"CORA frontal: none on the femur - the axes are almost parallel ({abs(info['frontal']):.1f}° to "
@@ -506,12 +562,20 @@ def femur_cora_lines(info):
         kind = "varus" if info["frontal"] > 0 else "valgus"
         lines.append(f"CORA frontal: femoral axis through the blue plane (marker) - correction "
                      f"{abs(info['frontal']):.1f}° ({kind}) to the target")
-        if info["cora_level"] < info["anchor_level"]:
+        if "frontal_base_offset" not in info and info["cora_level"] < info["anchor_level"]:
             lines.append("CORA frontal lies DISTAL of the metaphysis point - check the point and the target")
         if abs(info["frontal"]) < FEMUR_CORA_RELIABLE_DEG:
             lines.append(f"CORA frontal UNRELIABLE: only {abs(info['frontal']):.1f}° - a small axis offset moves it far")
     else:
         lines.append("CORA frontal: none - the femoral axis already stands at the target to the condylar axis")
+    return lines
+
+
+def femur_sagittal_cora_lines(info):
+    if not info:
+        return ["Sagittal plane / CORA: set 'Femur distal metaphysis' (by hand, centre of the metaphysis just "
+                "proximal of the trochlear groove)"]
+    lines = []
     # sagittal: one line - the angle of the orange plane to the femoral axis (+ procurvatum, - recurvatum)
     sag = info["sagittal"]
     text = f"CORA sagittal (Pro/Recurvatum): {sag:.1f}° - orange plane (condylar axis - metaphysis point)"
@@ -524,29 +588,38 @@ def femur_cora_lines(info):
 
 
 class VarusValgusFemurMeasurement(BaseMeasurement):
-    SPHERE_LABELS = ["medial femur condyle", "lateral femur condyle", FEMUR_CORA, FEMUR_CORA_SAGITTAL]
+    """'Varus/Valgus (CORA)': aLDFA with the frontal CORA (blue plane, its handle on the condylar axis).
+    Internally it still computes the whole distal info (also the sagittal value the planning reads);
+    the sagittal plane / CORA is shown by FemurSagittalCoraMeasurement."""
+    SPHERE_LABELS = ["medial femur condyle", "lateral femur condyle", FEMUR_CORA]
     AXIS_LABELS = ["Femoral shaft axis", "Femoral condylar axis"]
-    PLANE_LABELS = PLANES_FEMUR_DISTAL
+    PLANE_LABELS = [PLANE_FEMUR_TARGET]
     PLANE_DISPLAY_NAMES = FEMUR_PLANE_DISPLAY_NAMES
 
     def get_planes(self):
         info = getattr(self, "cora_info", None)
-        return info["planes"] if info else {}
+        return {k: v for k, v in info["planes"].items() if k in self.PLANE_LABELS} if info else {}
     OPTIONAL_LANDMARKS = FEMUR_DISTAL_OPTIONAL
     LANDMARK_ORDER = ["Femur midpoint 33%", "Femur midpoint 50%", "medial femur condyle", "lateral femur condyle",
-                      FEMUR_DISTAL_ANCHOR]
+                      FEMUR_DISTAL_ANCHOR, FEMUR_FRONTAL_SHIFT]
+    # 33 % / 50 % and the condyles are placed in 'Varus/Valgus + Anteversion' - listed here: only the
+    # metaphysis point (and the handle of the blue plane)
+    LISTED_LANDMARKS = [FEMUR_DISTAL_ANCHOR, FEMUR_FRONTAL_SHIFT]
 
     def result_lines(self, value, description):
-        return [f"{value:.2f}\N{DEGREE SIGN} {description}"] + femur_cora_lines(getattr(self, "cora_info", None))
+        return [f"{value:.2f}\N{DEGREE SIGN} {description}"] + femur_frontal_cora_lines(getattr(self, "cora_info", None))
 
     def _add_distal_axis(self, point_dict, medial, lateral):
+        if not self.with_cora:
+            self.cora_info, self.values = None, {}
+            return
         self.cora_info = femur_distal_cora(point_dict, medial, lateral, self.side)
         # .values["sagittal"]: the planning's sagittal TARGET value (see bones.FEMUR) - only with the
         # metaphysis point; without it the femur keeps the manual sagittal correction
         self.values = {"sagittal": self.cora_info["sagittal"]} if self.cora_info else {}
         if self.cora_info:
             self.axes.update(self.cora_info["axes"])
-            self.spheres.update(self.cora_info["spheres"])
+            self.spheres.update({k: v for k, v in self.cora_info["spheres"].items() if k in self.SPHERE_LABELS})
 
     def export_rows(self):
         """Extra CSV rows (measurement, value, description) - for collecting reference values."""
@@ -564,8 +637,10 @@ class VarusValgusFemurMeasurement(BaseMeasurement):
                          "mm proximal of the condylar axis"))
         return rows
 
-    def __init__(self):
-        super().__init__("aLDFA (Varus/Valgus Femur)")
+    def __init__(self, with_cora=True):
+        super().__init__("aLDFA (Varus/Valgus Femur)")      # internal key (planning / export) - unchanged
+        self.display_name = "Varus/Valgus (CORA)"
+        self.with_cora = with_cora
 
     def _measure(self, point_dict, radius_dict):
         medial_condyle, medial_radius = sphere_landmark(point_dict, radius_dict, "medial femur condyle")
@@ -606,31 +681,71 @@ class VarusValgusFemurMeasurement(BaseMeasurement):
             return aldfa, "aLDFA - normal"
         return aldfa, "aLDFA - Varus" if aldfa > ALDFA_REFERENCE_DEG else "aLDFA - Valgus"
 
-class AntetorsionMeasurement(BaseMeasurement):
-    SPHERE_LABELS = ["femur head", "medial femur condyle", "lateral femur condyle", FEMUR_CORA, FEMUR_CORA_SAGITTAL]
-    AXIS_LABELS = ["Femoral condylar axis", "Femoral neck axis", "Femoral shaft axis"]
-    PLANE_LABELS = PLANES_FEMUR_DISTAL
+class FemurSagittalCoraMeasurement(BaseMeasurement):
+    """'Pro/Recurvatum (CORA)': the orange plane through the condylar axis and the metaphysis point, its
+    tilt against the femoral axis (+ procurvatum, - recurvatum) and the sagittal CORA where the femoral
+    axis pierces it. The same value the planning reads from the aLDFA measurement."""
+    SPHERE_LABELS = ["medial femur condyle", "lateral femur condyle", FEMUR_CORA_SAGITTAL]
+    AXIS_LABELS = ["Femoral shaft axis", "Femoral condylar axis"]
+    PLANE_LABELS = [PLANE_FEMUR_SAGITTAL]
     PLANE_DISPLAY_NAMES = FEMUR_PLANE_DISPLAY_NAMES
-
-    def get_planes(self):
-        info = getattr(self, "cora_info", None)
-        return info["planes"] if info else {}
-    OPTIONAL_LANDMARKS = FEMUR_DISTAL_OPTIONAL
-    LANDMARK_ORDER = ["femur head", "femur neck", "Femur midpoint 33%", "Femur midpoint 50%",
-                      "medial femur condyle", "lateral femur condyle", FEMUR_DISTAL_ANCHOR]
+    LANDMARK_ORDER = ["Femur midpoint 33%", "Femur midpoint 50%", "medial femur condyle", "lateral femur condyle",
+                      FEMUR_DISTAL_ANCHOR]
+    # the other points come from 'Varus/Valgus + Anteversion' - listed here: only the metaphysis point
+    LISTED_LANDMARKS = [FEMUR_DISTAL_ANCHOR]
 
     def __init__(self):
-        super().__init__("Antetorsion")
-        self.display_name = "Antetorsion + aLDFA"
-        self._aldfa = None
+        super().__init__("Femur Pro/Recurvatum (CORA)")
+        self.display_name = "Pro/Recurvatum (CORA)"
+        self.cora_info = None
+
+    def get_planes(self):
+        info = self.cora_info
+        return {k: v for k, v in info["planes"].items() if k in self.PLANE_LABELS} if info else {}
 
     def result_lines(self, value, description):
-        lines = [f"Antetorsion: {value:.2f}\N{DEGREE SIGN}" + ("" if description == "Antetorsion" else f" ({description})")]
+        return [f"{abs(value):.2f}\N{DEGREE SIGN} {description}"] + femur_sagittal_cora_lines(self.cora_info)
+
+    def _measure(self, point_dict, radius_dict):
+        medial, medial_radius = sphere_landmark(point_dict, radius_dict, "medial femur condyle")
+        lateral, lateral_radius = sphere_landmark(point_dict, radius_dict, "lateral femur condyle")
+        self.spheres = {"medial femur condyle": (medial, medial_radius),
+                        "lateral femur condyle": (lateral, lateral_radius)}
+        self.axes = {"Femoral shaft axis": (point_dict["Femur midpoint 50%"], point_dict["Femur midpoint 33%"]),
+                     "Femoral condylar axis": (medial, lateral)}
+        point_dict[FEMUR_DISTAL_ANCHOR]                      # required here (not optional)
+        self.cora_info = femur_distal_cora(point_dict, medial, lateral, self.side, frontal_handle=False)
+        info = self.cora_info
+        self.axes.update(info["axes"])
+        self.spheres.update({k: v for k, v in info["spheres"].items() if k in self.SPHERE_LABELS})
+        value = info["sagittal"]
+        if abs(value) < 0.05:
+            return value, "neutral"
+        return value, "Procurvatum" if value > 0 else "Recurvatum"
+
+
+class AntetorsionMeasurement(BaseMeasurement):
+    """'Varus/Valgus + Anteversion': aLDFA and the antetorsion (anteversion) of the femur - without the
+    CORA planes (those are 'Varus/Valgus (CORA)' and 'Pro/Recurvatum (CORA)')."""
+    SPHERE_LABELS = ["femur head", "medial femur condyle", "lateral femur condyle"]
+    AXIS_LABELS = ["Femoral condylar axis", "Femoral neck axis", "Femoral shaft axis"]
+    LANDMARK_ORDER = ["femur head", "femur neck", "lateral femur condyle", "medial femur condyle",
+                      "Femur midpoint 33%", "Femur midpoint 50%"]
+
+    def __init__(self):
+        super().__init__("Antetorsion")                     # internal key (planning / export) - unchanged
+        self.display_name = "Varus/Valgus + Anteversion"
+        self._aldfa = None
+        self.cora_info = None
+
+    def result_lines(self, value, description):
+        lines = []
         if self._aldfa is not None:
             aldfa_value, aldfa_description = self._aldfa
             kind = aldfa_description.split(" - ", 1)[-1] if " - " in aldfa_description else aldfa_description
             lines.append(f"aLDFA: {aldfa_value:.2f}\N{DEGREE SIGN} ({kind})")
-            lines += femur_cora_lines(getattr(self, "cora_info", None))
+        lines.append(f"Anteversion: {value:.2f}\N{DEGREE SIGN}" +
+                     ("" if description == "Antetorsion" else " (retroversion)"))
         return lines
 
     def _measure(self, point_dict, radius_dict):
@@ -651,13 +766,9 @@ class AntetorsionMeasurement(BaseMeasurement):
         }
         # aLDFA from the same landmarks (shaft 33 % / 50 %, condyles) - shown together with the
         # antetorsion; the stand-alone aLDFA measurement is unchanged
-        aldfa = VarusValgusFemurMeasurement()
+        aldfa = VarusValgusFemurMeasurement(with_cora=False)
         aldfa.side = self.side
         self._aldfa = aldfa._measure(point_dict, radius_dict)
-        self.cora_info = aldfa.cora_info
-        if self.cora_info:
-            self.axes.update(self.cora_info["axes"])
-            self.spheres.update(self.cora_info["spheres"])
         normal = vector_with_two_points(point_dict["Femur midpoint 50%"], point_dict["Femur midpoint 33%"])
         vector_distal_femur = vector_with_two_points(medial_condyle, lateral_condyle)
         vector_femur_neck = vector_with_two_points(center, point_dict["femur neck"])
@@ -694,6 +805,7 @@ class TibialMetatarsalAngleMeasurement(BaseMeasurement):
 
     def __init__(self):
         super().__init__("Tibial Metatarsal Angle")       # internal key (planning / export) - unchanged
+        self.merged_into = "Tibia Torsion"                 # listed together with the tibial torsion
         self.display_name = "Tibio-metatarsal rotation"
 
     def _measure(self, point_dict, radius_dict):

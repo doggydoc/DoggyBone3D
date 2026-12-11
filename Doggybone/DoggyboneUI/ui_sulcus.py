@@ -301,8 +301,11 @@ class SulcusPinMixin:
             f"bone along the pin {pin['bone_length']:.1f} mm"
             + (f", cut plane {depth:.1f} mm below the entry. " if depth is not None else ". ")
             + "Arrows: shift in the frontal plane, ring: tilt in the sagittal plane. "
-            + ("PGR: the saw slot lies in the cut plane - built with 'Extrude guide'."
+            + ("PGR: the cut plane is set with its own gizmo (blue plane) - the guide ends flush in it."
                if self._trochlea_variant() == "pgr"
+               else "Planning only - built into the saw guide of the osteotomy."
+               if self._guide_mode_is_trochlea() and not self._trochlea_beta_enabled()
+               and self._trochlea_with_osteotomy()
                else "Built into the guide with 'Extrude guide'."))
 
     def _sulcus_pin_plan(self, gap):
@@ -321,6 +324,63 @@ class SulcusPinMixin:
             return None
         pin["label"], pin["segment"] = "S", "sulcus"
         return pin
+
+    def _apply_trochlea_planning_only(self, trochlea):
+        """Trochlea (beta off): pin planning only - the guide building controls are hidden while it is
+        shown and come back for the other guides."""
+        tools = getattr(self, "_guide_tool_buttons", {})
+        gap_field = getattr(self, "guide_gap", None)
+        widgets = [tools.get("brush_add"), tools.get("brush_remove"), tools.get("trim"),
+                   getattr(self, "guide_brush_radius", None), getattr(self, "_brush_size_label", None),
+                   getattr(self, "guide_delete_button", None), getattr(self, "guide_extrude_button", None),
+                   getattr(self, "guide_label_mode", None), getattr(self, "guide_undo_trim_button", None),
+                   getattr(self, "guide_export_button", None), getattr(self, "export_corrected_bone_button", None),
+                   getattr(self, "export_report_button", None),
+                   gap_field.parentWidget() if gap_field is not None else None]          # the guide parameters
+        hidden = self.__dict__.setdefault("_trochlea_planning_hidden", [])
+        button = getattr(self, "sulcus_pin_button", None)
+        if trochlea and button is not None:
+            planned = self._trochlea_variant() == "mamamia"
+            if button.checked != planned:
+                button.setChecked(planned)              # planned here -> built into the saw guide
+        # with an osteotomy of the femur the pin goes into its saw guide (planning only here); without one
+        # the trochlea guide itself is built - only with the MaMaMia pin
+        if trochlea and self._trochlea_with_osteotomy():
+            auto = self.__dict__.get("_guide_auto_hidden", [])
+            for widget in widgets:
+                if widget is None:
+                    continue
+                was_auto = any(widget is other for other in auto)
+                if was_auto:                              # hidden only for the moment by the panel fitter
+                    auto[:] = [other for other in auto if other is not widget]
+                if (not widget.isHidden() or was_auto) and not any(widget is h for h in hidden):
+                    widget.setVisible(False)
+                    hidden.append(widget)
+        else:
+            for widget in hidden:
+                try:
+                    widget.setVisible(True)
+                except ValueError:
+                    pass
+            hidden[:] = []
+
+    def _trochlea_with_osteotomy(self):
+        """True if a cutting plane of the femur (this side) exists - then the MaMaMia pin is part of the
+        osteotomy's saw guide and '3. Trochlea' only plans it."""
+        side = self._sulcus_side().lower()
+        bone = getattr(self, "SULCUS_BONE", "Femur")
+        try:
+            names = (self._plane_node_name(side, bone), self._distal_plane_node_name(side, bone))
+        except Exception:
+            return False
+        return any(slicer.mrmlScene.GetFirstNodeByName(name) is not None for name in names)
+
+    @staticmethod
+    def _trochlea_beta_enabled():
+        """Trochlea part (3rd guide 'Trochlea', MaMaMia pin / PGR cut in the saw guide): beta - off unless
+        the setting 'Doggybone/TrochleaBeta' is true."""
+        value = qt.QSettings().value("Doggybone/TrochleaBeta", "false")
+        return str(value).lower() in ("true", "1", "yes")
 
     def _sync_sulcus_visibility(self):
         """The MaMaMia pin belongs to the saw guide (uncut bone): its controls, gizmo, pin and cut plane are
@@ -346,24 +406,74 @@ class SulcusPinMixin:
         label = getattr(self, "_trochlea_variant_label", None)
         if grid is not None and label is not None and getattr(self, "_trochlea_at_left", None) != trochlea:
             self._trochlea_at_left = trochlea
-            for widget in (label, self.trochlea_variant):
+            depth_label = getattr(self, "_sulcus_depth_label", None)
+            depth = getattr(self, "sulcus_depth", None)
+            pin_label = getattr(self, "_sulcus_pin_label", None)
+            pin_box = getattr(self, "guide_sulcus_pin", None)
+            movable = [label, self.trochlea_variant] + [w for w in (depth_label, depth, pin_label, pin_box)
+                                                         if w is not None]
+            for widget in movable:
+                if widget.parentWidget() is not None and widget.parentWidget().layout() is not None:
+                    widget.parentWidget().layout().removeWidget(widget)
                 grid.removeWidget(widget)
+            # 'Cut depth' right behind 'Trochlea': same row in the trochlea guide, below it in the saw guide
             if trochlea:
                 grid.addWidget(label, 2, 0)
                 grid.addWidget(self.trochlea_variant, 2, 1)
+                depth_row = 2
             else:
                 grid.addWidget(label, 2, 2, qt.Qt.AlignRight | qt.Qt.AlignVCenter)
                 grid.addWidget(self.trochlea_variant, 2, 3)
+                depth_row = 3
+            if depth_label is not None and depth is not None:
+                grid.addWidget(depth_label, depth_row, 2, qt.Qt.AlignRight | qt.Qt.AlignVCenter)
+                grid.addWidget(depth, depth_row, 3)
+                depth_label.setMinimumWidth(0)
+                depth_label.setMaximumWidth(16777215)
+            if pin_label is not None and pin_box is not None:
+                # 'Pin Ø' of the MaMaMia pin: left in the row under 'Trochlea' (both guides)
+                grid.addWidget(pin_label, 3, 0)
+                grid.addWidget(pin_box, 3, 1)
         # 'Trochlea' choice for both: saw guide None / MaMaMia pin, trochlea guide MaMaMia pin / PGR cut
+        # 'Cut depth' (below the pin entry): MaMaMia only - the PGR plane is set directly with its gizmo
+        cut_depth = saw and femur and self._trochlea_variant() == "mamamia"
+        pin_size = saw and femur and self._trochlea_variant() == "mamamia"       # PGR: no pin sleeve
         for name, visible in (("sulcus_pin_button", False), ("trochlea_variant", saw and femur),
-                              ("_trochlea_variant_label", saw and femur)):
+                              ("_trochlea_variant_label", saw and femur),
+                              ("sulcus_depth", cut_depth), ("_sulcus_depth_label", cut_depth),
+                              ("guide_sulcus_pin", pin_size), ("_sulcus_pin_label", pin_size)):
             item = getattr(self, name, None)
             if item is not None:
                 item.setVisible(visible)
+        if not self._trochlea_beta_enabled():
+            # beta off: '3. Trochlea' only PLANS the MaMaMia pin (position / orientation) - no guide is built,
+            # no PGR; the saw guide has no trochlea option. 'Doggybone/TrochleaBeta' = true: everything.
+            hidden = ["_sulcus_widget"] + ([] if trochlea else
+                                           ["trochlea_variant", "_trochlea_variant_label", "sulcus_depth",
+                                            "_sulcus_depth_label", "guide_sulcus_pin", "_sulcus_pin_label"])
+            for name in hidden:
+                item = getattr(self, name, None)
+                if item is not None:
+                    item.setVisible(False)
+            self._apply_trochlea_planning_only(trochlea)
+            # the MaMaMia pin planned under '3. Trochlea' is part of the saw guide (sleeve) - no PGR there
+            button = getattr(self, "sulcus_pin_button", None)
+            box = getattr(self, "trochlea_variant", None)
+            if box is not None and box.findText("None") >= 0 and box.findText("PGR cut") >= 0:
+                want = "MaMaMia pin" if button is not None and button.checked else "None"
+                if box.currentText != want:
+                    was = box.blockSignals(True)
+                    box.setCurrentText(want)
+                    box.blockSignals(was)
         show = (saw and femur and panel is not None and not panel.collapsed
                 and self._sulcus_diameter() is not None)
+        pgr = show and hasattr(self, "_trochlea_variant") and self._trochlea_variant() == "pgr"
         side = self._sulcus_side()
         for name in self._sulcus_names(side) + (self._sulcus_plane_name(side),):
             node = slicer.mrmlScene.GetFirstNodeByName(name)
             if node is not None and node.GetDisplayNode() is not None:
-                node.GetDisplayNode().SetVisibility(show)
+                node.GetDisplayNode().SetVisibility(show and not pgr)     # PGR: its own plane instead
+        if hasattr(self, "_pgr_plane_node"):
+            plane = self._pgr_plane_node(create=pgr)
+            if plane is not None and plane.GetDisplayNode() is not None:
+                plane.GetDisplayNode().SetVisibility(pgr)

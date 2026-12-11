@@ -165,9 +165,12 @@ class ReportMixin:
             info = getattr(self, "_sulcus_report", None) or {}
             variant = self._trochlea_variant() if hasattr(self, "_trochlea_variant") else "mamamia"
             if sulcus is not None and variant == "pgr":
-                depth = info.get("cut_depth")
-                pins.append(("S", "PGR trochlear resection: saw slot in the cut plane (_|_ pin axis"
-                             + (f", {depth:.1f} mm below the entry" if depth is not None else "") + ")",
+                res = self._pgr_resection_info() if hasattr(self, "_pgr_resection_info") else None
+                face = ("guide face flush in the cut plane, lateral (no slot)" if self._guide_mode_is_trochlea()
+                        else "saw slot in the cut plane")
+                pins.append(("S", f"PGR trochlear resection: {face}"
+                             + (f", up to {res['depth']:.1f} mm deep, {res['angle']:.1f}° to _|_ pin axis"
+                                if res else "") ,
                              "-", "-"))
                 sulcus = None
             if sulcus is not None:

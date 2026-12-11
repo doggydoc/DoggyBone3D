@@ -165,3 +165,54 @@ class StatusLabel(qt.QLabel):
         callback = getattr(self, "on_text_changed", None)
         if callback is not None:
             callback()                   # e.g. lay the section out again for the new height
+
+
+class SectionFitter:
+    """Keeps a collapsible section exactly as high as its content. The module panel lays the sections
+    out height-for-width and can squeeze one below its content - rows of buttons / fields then run into
+    each other. While the section is open its minimum height follows its content (checked every
+    0.4 s and after collapsing / expanding), so every row keeps its normal gap."""
+
+    def __init__(self, box, interval_ms=400):
+        self.box = box
+        self._last = None
+        self.timer = qt.QTimer()
+        self.timer.setInterval(int(interval_ms))
+        self.timer.timeout.connect(self.fit)
+        box.connect("contentsCollapsed(bool)", lambda _c: qt.QTimer.singleShot(0, self.fit))
+        self.timer.start()
+
+    def stop(self):
+        try:
+            self.timer.stop()
+        except Exception:
+            pass
+
+    def fit(self, force=False):
+        box = self.box
+        try:
+            layout = box.layout()
+            if layout is None:
+                return
+            if box.collapsed:
+                if box.minimumHeight != 0:
+                    box.setMinimumHeight(0)
+                self._last = None
+                return
+            # every row block (a QWidget holding a grid / box layout) as high as its visible content
+            for i in range(layout.count()):
+                widget = layout.itemAt(i).widget()
+                if widget is None or widget.layout() is None or widget.className() != "QWidget":
+                    continue
+                need = widget.layout().minimumSize().height() if widget.visible else 0
+                if widget.minimumHeight != need:
+                    widget.setMinimumHeight(need)
+            # the full preferred height: a word-wrapped label is measured at its (narrower) preferred width,
+            # so this errs on the safe side (a little room below the last row, never overlapping rows)
+            height = box.sizeHint.height()
+            if force or height != self._last:
+                self._last = height
+                box.setMinimumHeight(height)
+                layout.invalidate()
+        except ValueError:
+            self.stop()                          # the widget was destroyed (module reload)

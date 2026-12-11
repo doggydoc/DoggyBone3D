@@ -82,12 +82,13 @@ class TibiaTargetsMixin:
             self.tibia_target_rows[key] = {"current": current, "target": target, "use": use, "planned": planned}
         refresh = qt.QPushButton("Update current values")
         refresh.clicked.connect(self._refresh_tibia_current)
-        grid.addWidget(refresh, len(TIBIA_TARGET_ROWS) + 1, 0, 1, 5)
+        # 'Torsion correction via' right under the values, then 'Update current values'
         torsion_row = qt.QHBoxLayout()
         torsion_row.setContentsMargins(0, 0, 0, 0)
         torsion_row.addWidget(qt.QLabel("Torsion correction via"))
         torsion_row.addWidget(self.tibia_torsion_reference, 1)
-        grid.addLayout(torsion_row, len(TIBIA_TARGET_ROWS) + 2, 0, 1, 5)
+        grid.addLayout(torsion_row, len(TIBIA_TARGET_ROWS) + 1, 0, 1, 5)
+        grid.addWidget(refresh, len(TIBIA_TARGET_ROWS) + 2, 0, 1, 5)
         form_layout.addRow(self.tibia_targets_widget)
         self._restore_tibia_targets()
         self._apply_torsion_reference()

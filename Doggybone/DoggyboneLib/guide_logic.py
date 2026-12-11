@@ -1372,33 +1372,35 @@ def reduction_web(pins, axis, bone_obb, height=15.0, web_width=6.0, wall=2.0, ga
     # bone); the columns are joined by flat BEAMS, each beam just `clearance` mm above the highest bone
     # below IT (not the highest bone anywhere) - low guide, free space for the plate and screws
     web_levels, pin_tops = None, None
-
-
+    # The guide is always built at the HIGHER of the two variants (full-height seat vs. contact only at
+    # the pins), so switching 'Contact only at pins' changes the underside, never the top / guide height.
+    z_top_full = z_top
+    # the webs FOLLOW the bone surface `clearance` mm above it (conservative: highest bone within ~1 mm)
+    from scipy.ndimage import distance_transform_edt
+    size = max(3, int(round(1.0 / voxel)) | 1)
+    bone_hi = maximum_filter(np.where(np.isnan(seat_raw), -np.inf, seat_raw), size=size, mode="nearest")
+    finite = np.isfinite(bone_hi)
+    if not finite.any():
+        bone_hi = np.full(U2.shape, float(local[:, 2].max()) + float(gap))
+    elif not finite.all():                           # beside the bone: take the nearest bone height
+        indices = distance_transform_edt(~finite, return_distances=False, return_indices=True)
+        bone_hi = bone_hi[tuple(indices)]
+    web_bottom_field = bone_hi - float(gap) + float(clearance)
+    if limit_to_contact:
+        web_bottom_field = np.maximum(web_bottom_field, floor)     # webs not below the contact points
+    if wrap_limit is not None:
+        web_bottom_field = np.maximum(web_bottom_field, wrap_floor)   # nor round the bone flank
+    # ONE block with a flat top: its underside (the webs) follows the bone `clearance` mm above it,
+    # the top is level - `web_thickness` above the highest web underside; the columns reach the bone
+    on_webs = footprint_2d(top_nodes, bosses=False) <= voxel
+    highest = float(web_bottom_field[on_webs].max()) if on_webs.any() else float(local[:, 2].max()) + float(clearance)
+    z_top_contact = max(highest, float(local[:, 2].max()) + float(clearance)) + float(web_thickness)
+    z_top = max(z_top_full, z_top_contact)
+    top_nodes = np.array([centre_at(i, z_top) for i in range(len(pins))])
     if contact_only:
-        # the webs FOLLOW the bone surface `clearance` mm above it (conservative: highest bone within ~1 mm)
-        from scipy.ndimage import distance_transform_edt
-        size = max(3, int(round(1.0 / voxel)) | 1)
-        bone_hi = maximum_filter(np.where(np.isnan(seat_raw), -np.inf, seat_raw), size=size, mode="nearest")
-        finite = np.isfinite(bone_hi)
-        if not finite.any():
-            bone_hi = np.full(U2.shape, float(local[:, 2].max()) + float(gap))
-        elif not finite.all():                           # beside the bone: take the nearest bone height
-            indices = distance_transform_edt(~finite, return_distances=False, return_indices=True)
-            bone_hi = bone_hi[tuple(indices)]
-        web_bottom_field = bone_hi - float(gap) + float(clearance)
-        if limit_to_contact:
-            web_bottom_field = np.maximum(web_bottom_field, floor)     # webs not below the contact points
-        if wrap_limit is not None:
-            web_bottom_field = np.maximum(web_bottom_field, wrap_floor)   # nor round the bone flank
-        # ONE block with a flat top: its underside (the webs) follows the bone `clearance` mm above it,
-        # the top is level - `web_thickness` above the highest web underside; the columns reach the bone
-        on_webs = footprint_2d(top_nodes, bosses=False) <= voxel
-        highest = float(web_bottom_field[on_webs].max()) if on_webs.any() else float(local[:, 2].max()) + float(clearance)
-        z_top = max(highest, float(local[:, 2].max()) + float(clearance)) + float(web_thickness)
         web_top_field = np.full(U2.shape, z_top)
         web_levels = True
         pin_tops = [z_top] * len(pins)
-        top_nodes = np.array([centre_at(i, z_top) for i in range(len(pins))])
     z0 = float(np.nanmin(seat[need])) - 3.0 * voxel
     z1 = z_top + 3.0 * voxel
     nz = int(np.ceil((z1 - z0) / voxel)) + 1
@@ -2733,7 +2735,7 @@ def trim_mask_projective(shape, origin, voxel, R, matrix, polygon_ndc, raster=10
 def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=None, block=False,
                    parts=None, bridges=True, bridge_radius=1.75, voxel=None, rim_round=1.0, fillet=1.0,
                    trim_undercut=True, min_feature=0.3, outer_smooth=0.75, pit_close=1.0, sleeves=False,
-                   smooth_surface=True, trims=(), exact_parts=True):
+                   smooth_surface=True, trims=(), exact_parts=True, cut_faces=()):
     """Guide body from the distance field of the bone.
     bone: closed bone surface (whole bone or the fragments); mesh + selected: the painted contact
     region (bool per vertex of the bone-surface ROI mesh); direction: the guide side (insertion
@@ -2934,8 +2936,8 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
     n_sleeves = 0
     if sleeves:
         for pin in (pins or []):
-            if "error" in pin:
-                continue
+            if "error" in pin or pin.get("no_sleeve"):
+                continue                                 # e.g. the wedge pin: a bore only, no sleeve
             a = R @ unit(np.asarray(pin["axis"], float))
             E = R @ np.asarray(pin["entry"], float)
             t_top = float((R @ np.asarray(pin["top"], float) - E) @ a)
@@ -2995,6 +2997,10 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
             # beyond the slot ends the kerf plane is kept clean as well (no shell remnants hugging the
             # bone flank in the cut) - only the saw block (its end caps) and the bridges span the cut
             F = np.where(keep_across, F, np.maximum(F, -across)).astype(np.float32)
+    # open cutting faces (e.g. the PGR resection of the trochlea): no material on the removed side of the
+    # plane - the guide ends flush in the plane and the saw blade rests on that flat face (no slot)
+    for face_point, face_normal in (cut_faces or ()):
+        F = np.maximum(F, plane_dist(face_point, unit(np.asarray(face_normal, float)))).astype(np.float32)
     for pin in (pins or []):
         if "error" in pin:
             continue
@@ -3032,7 +3038,8 @@ def sdf_guide_body(bone, mesh, selected, direction, gap, wall, slots=None, pins=
     iso.Update()
     surface = iso.GetOutput()
     if smooth_surface and surface.GetNumberOfPoints() > 0:
-        surface = _smooth_keep_fit_faces(surface, D, gap, pins or [], good, block, R, half)
+        faces = [dict(centre=np.asarray(c, float), normal=unit(np.asarray(nv, float))) for c, nv in (cut_faces or ())]
+        surface = _smooth_keep_fit_faces(surface, D, gap, pins or [], list(good) + faces, block, R, half)
     out = _poly_to_local(surface, R.T)                                # back to world
     regions = vtk.vtkPolyDataConnectivityFilter()
     regions.SetInputData(out)

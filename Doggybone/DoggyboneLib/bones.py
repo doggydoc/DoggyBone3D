@@ -31,7 +31,7 @@ FEMUR = BoneConfig(
     sagittal_target_measurement="aLDFA (Varus/Valgus Femur)",
     sagittal_target_key="sagittal",
     sagittal_target_optional=True,
-    measurements=("Antetorsion", "aLDFA (Varus/Valgus Femur)", "Femorotibial Rotation"),
+    measurements=("Antetorsion", "aLDFA (Varus/Valgus Femur)", "Femur Pro/Recurvatum (CORA)", "Femorotibial Rotation"),
     # start the plane distal to the 50 % landmark, halfway to the condyles (same shaft line)
     start_plane_toward_ml_landmarks=0.5,
 )

@@ -4,7 +4,7 @@
 # (CTK, LMU Munich) - https://github.com/jburgp/BoneAngleMeter_public
 # Licensed under the MIT License, see LICENSE in the repository root.
 
-from DoggyboneLib.landmark_logic import SimpleLandmark, SphereLandmark, CentroidLandmark
+from DoggyboneLib.landmark_logic import SimpleLandmark, SphereLandmark, CentroidLandmark, AxisLandmark
 
 # first guess of the bone axis for the diaphysis centres (proximal names, distal names)
 TIBIA_AXIS = (("intercondylar eminence",), ("Talus centre",))
@@ -12,36 +12,46 @@ FEMUR_AXIS = (("femur head",), ("medial femur condyle", "lateral femur condyle")
 
 LANDMARKS = [
     CentroidLandmark('distal tibia midpoint',
-                     "Choose the most distal midpoint of the diaphysis in a circular tibia transversal plane. "
-                     "A click at that height is enough: the point is set to the area centroid of the cross-section.",
+                     "Click on the distal tibial diaphysis at the most distal level where the cross-section is still "
+                     "round. Only the height of the click counts: the point is set to the area centroid of the bone "
+                     "cross-section at that level (perpendicular to the local bone axis, medullary canal included).",
                      r"Resources/descriptions/disttibiamiddpoint.png", axis_from=TIBIA_AXIS),
     CentroidLandmark('proximal tibia midpoint',
-                     "Choose the point in the middle of the diaphysis at the height of the foramen nutricum. "
-                     "A click at that height is enough: the point is set to the area centroid of the cross-section.",
+                     "Click on the tibial diaphysis at the level of the nutrient foramen. Only the height of the "
+                     "click counts: the point is set to the area centroid of the bone cross-section at that level "
+                     "(perpendicular to the local bone axis, medullary canal included).",
                      r"Resources/descriptions/proxtibiamidpoint.png", axis_from=TIBIA_AXIS),
     SimpleLandmark('lateral cochlea',
-                   "Choose the most cranial point on the cochlea tibiae lateralis.",
+                   "Choose the most cranial point of the lateral cochlea tibiae (distal reference axis of the "
+                   "tibial torsion).",
                    r"Resources/descriptions/lateralcochlea.png"),
     SimpleLandmark('medial cochlea',
-                   "Choose the most cranial point on the cochlea tibiae medialis.",
+                   "Choose the most cranial point of the medial cochlea tibiae (distal reference axis of the tibial "
+                   "torsion).",
                    r"Resources/descriptions/medialcochlea.png"),
     SimpleLandmark('condylus medialis tibiae',
-                   "Choose the most caudal point on the convex condyle surface.",
+                   "Choose the most caudal point on the convex surface of the medial tibial condyle (proximal "
+                   "reference axis for torsion and rotation; with the TPA it fixes the sagittal plane).",
                    r"Resources/descriptions/condylusmedtibiae.png"),
     SimpleLandmark('condylus lateralis tibiae',
-                   "Choose the most caudal point on the convex condyle surface.",
+                   "Choose the most caudal point on the convex surface of the lateral tibial condyle (proximal "
+                   "reference axis for torsion and rotation; with the TPA it fixes the sagittal plane).",
                    r"Resources/descriptions/condyluslateralistibiae.png"),
     SimpleLandmark('lateral condyle articulation point tibia',
-                   "Choose the lowest midpoint of the condylus tibialis lateralis articulation groove.",
+                   "Choose the lowest point in the middle of the articular groove of the lateral tibial condyle "
+                   "(proximal joint line, aMPTA).",
                    r"Resources/descriptions/latcondylearticulationpoint.png"),
     SimpleLandmark('medial condyle articulation point tibia',
-                   "Choose the lowest midpoint of the condylus tibialis medialis articulation groove.",
+                   "Choose the lowest point in the middle of the articular groove of the medial tibial condyle "
+                   "(proximal joint line, aMPTA).",
                    r"Resources/descriptions/medialcondylearticulationpoint.png"),
     SimpleLandmark('medial cochlea articulation point tibia',
-                   "Choose the lowest midpoint of the cochlea tibialis medialis articulation groove.",
+                   "Choose the lowest point in the middle of the articular groove of the medial cochlea (distal "
+                   "joint line, aMDTA).",
                    r"Resources/descriptions/medcochleaarticulationpoint.png"),
     SimpleLandmark('lateral cochlea articulation point tibia',
-                   "Choose the lowest midpoint of the cochlea tibialis lateralis articulation groove.",
+                   "Choose the lowest point in the middle of the articular groove of the lateral cochlea (distal "
+                   "joint line, aMDTA).",
                    r"Resources/descriptions/lateralcochleaarticulationpoint.png"),
     SimpleLandmark('medial talus',
                    "Choose the most dorsal point on the trochlea tali.",
@@ -50,16 +60,20 @@ LANDMARKS = [
                    "Choose the most dorsal point on the trochlea tali.",
                    r"Resources/descriptions/lateraltalus.png"),
     SimpleLandmark('intercondylar eminence',
-                   "Choose the centre between the medial and lateral intercondylar tubercles (proximal point of the tibial mechanical / functional axis).",
+                   "Choose the centre between the medial and lateral intercondylar tubercles - proximal end of the "
+                   "mechanical (functional) axis used for the TPA.",
                    r""),
     SimpleLandmark('cranial medial tibial plateau',
-                   "Choose the most cranial point of the articular surface of the medial tibial condyle (cranial end of the plateau line).",
+                   "Choose the most cranial point of the articular surface of the medial tibial condyle - the line "
+                   "to the caudal point is the plateau line of the TPA.",
                    r""),
     SimpleLandmark('caudal medial tibial plateau',
-                   "Choose the most caudal point of the articular surface of the medial tibial condyle (caudal end of the plateau line).",
+                   "Choose the most caudal point of the articular surface of the medial tibial condyle - the line "
+                   "to the cranial point is the plateau line of the TPA.",
                    r""),
     SimpleLandmark('Talus centre',
-                   "Choose the center of the talus.",
+                   "Choose the centre of the talus (trochlea tali), checked in the frontal and the sagittal view - "
+                   "distal end of the mechanical (functional) axis.",
                    r"Resources/descriptions/taluscentre.png"),
     SimpleLandmark('Metatarsal centre',
                    "Choose the center of the metatarsal bone, at the level used for the distal reference point of the tibio-metatarsal rotation.",
@@ -71,21 +85,25 @@ LANDMARKS = [
                    "Place the center inside the lateral condyle, then adjust the sphere's radius until it best matches the condyle surface.",
                    r"Resources/descriptions/lateralfemurcondyle.png"),
     CentroidLandmark('Femur midpoint 33%',
-                     "Choose the point at 33 % of the femoral length (one third), measured from the proximal end, in the "
-                     "middle of the diaphysis. 'Update 33 % / 50 %' sets it from the femur head and condyle spheres; a click "
-                     "at any height is centred in the cross-section.",
+                     "Midpoint of the femoral diaphysis at 33 % of the femoral length from proximal. 'Update 33 % / "
+                     "50 %' places it from the femoral head and condyle spheres; a manual click only gives the height "
+                     "- the point is centred in the cross-section.",
                      r"Resources/descriptions/proxfemurmidpoint.png", axis_from=FEMUR_AXIS, fraction=0.33),
     CentroidLandmark('Femur midpoint 50%',
-                     "Choose the point at 50 % of the femoral length (mid-femur), in the middle of the diaphysis. "
-                     "'Update 33 % / 50 %' sets it from the femur head and condyle spheres; a click at any height is "
-                     "centred in the cross-section.",
+                     "Midpoint of the femoral diaphysis at 50 % of the femoral length (mid-femur). 'Update 33 % / 50 "
+                     "%' places it from the femoral head and condyle spheres; a manual click only gives the height - "
+                     "the point is centred in the cross-section.",
                      r"Resources/descriptions/distfemurmidpoint.png", axis_from=FEMUR_AXIS, fraction=0.50),
     SimpleLandmark('Femur distal metaphysis',
-                   "OPTIONAL - set BY HAND in the centre of the distal metaphysis, just PROXIMAL of the trochlear "
-                   "groove (sulcus trochlearis) - check it in two slice views. Blue plane: through it at the aLDFA "
-                   "target to the condylar axis; orange plane: through the condylar axis and this point. The CORAs "
-                   "are where the femoral axis pierces the planes.",
+                   "OPTIONAL - set by hand in the centre of the distal metaphysis, just proximal of the trochlear "
+                   "groove; check it in two slice views. Used for the frontal CORA (blue plane, 'Varus/Valgus "
+                   "(CORA)') and the sagittal CORA (orange plane, 'Pro/Recurvatum (CORA)').",
                    r""),
+    AxisLandmark('Femur frontal plane point',
+                 "OPTIONAL - appears where the blue plane meets the condylar axis. Drag it medially / laterally: "
+                 "it stays on the condylar axis and moves the blue plane and the frontal CORA with it. Delete it "
+                 "to return the plane to the metaphysis point.",
+                 r"", line_from=("medial femur condyle", "lateral femur condyle")),
     SimpleLandmark('femur neck', 
                    "Choose the center of the proximal femoral metaphysis on the height of the highest elevation of the lesser trochanter.", 
                    r"Resources/descriptions/femurneck.png"),

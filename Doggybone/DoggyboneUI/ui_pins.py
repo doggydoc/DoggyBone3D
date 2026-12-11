@@ -1296,19 +1296,114 @@ class PinsMixin:
         pin["centre"] = centre
         return pin
 
+    def _update_shortening_holes_only(self):
+        """+Holes P / D changed: only the empty extra holes are rebuilt - they continue each pin row (same line,
+        same step) beyond its last pin. The pins themselves are NOT laid out again (a new layout could move
+        them and date both guides). Returns a short text for the status."""
+        M, moved = self._correction_state()
+        node = slicer.mrmlScene.GetFirstNodeByName(self.REDUCTION_PIN_MARKS)
+        if M is None or node is None:
+            return "no correction preview / pins"
+        direction, _shafts, error = self._reduction_pin_frame(M, moved)
+        if error:
+            return error
+        fragments = self._corrected_fragments()
+        frames = self._fragment_cut_frames(M, moved, fragments)
+        _auto_first, auto_spacing = self._pin_row_defaults()
+        boxes = {"proximal": self.pin_row_spacing_proximal, "distal": self.pin_row_spacing_distal}
+        for i in reversed(range(node.GetNumberOfControlPoints())):      # the old holes go
+            if self._pin_kind(node, i)[1] == "extra":
+                node.RemoveNthControlPoint(i)
+        notes = []
+        for segment in ("proximal", "distal"):
+            holes = self._shortening_holes(segment)
+            self.__dict__.setdefault("_shortening_info", {}).pop(segment, None)
+            if not holes or segment not in frames:
+                continue
+            origin, s_dir = frames[segment]
+            s_dir = np.asarray(s_dir, float)
+            row = []                                  # the automatic pins of this row (hand-set ones excluded)
+            for i in range(node.GetNumberOfControlPoints()):
+                seg, kind = self._pin_kind(node, i)
+                if seg == segment and kind in ("auto", "autofree"):
+                    row.append(np.array(node.GetNthControlPointPositionWorld(i), float))
+            if not row:
+                notes.append(f"{segment}: no automatic pin row - 'Place pins' first")
+                continue
+            row.sort(key=lambda p: float(np.dot(p - origin, s_dir)))
+            levels = [float(np.dot(p - origin, s_dir)) for p in row]
+            step = float(boxes[segment].value) or auto_spacing
+            if len(row) > 1 and levels[-1] - levels[0] > 0.5 * step:
+                gaps = max(1, int(round((levels[-1] - levels[0]) / step)))
+                step = (levels[-1] - levels[0]) / gaps          # the real step of the row
+            # index of each pin in the row (the first one is one step from the cut; a pin replaced by hand
+            # leaves its index out) and a point of the row line at pin 1 (staggered offsets average out)
+            index_of = [max(0, int(round(lv / step)) - 1) for lv in levels]
+            line0 = np.mean([p - k * step * s_dir for p, k in zip(row, index_of)], axis=0)
+            count = max(int(self.pin_row_count.value), max(index_of) + 1)
+            made = 0
+            for j in range(holes):
+                point = line0 + (count + j) * step * s_dir
+                extra = self._line_pin(segment, point, fragments, direction, origin, s_dir)
+                if "error" in extra:
+                    notes.append(f"{segment} hole {j + 1}: {extra['error']}")
+                    break
+                index = node.AddControlPointWorld(vtk.vtkVector3d(*[float(v) for v in extra["entry"]]))
+                node.SetNthControlPointDescription(index, f"{segment}|extra")
+                made += 1
+            self.__dict__.setdefault("_shortening_info", {})[segment] = (made, holes, step)
+            notes.append(f"{segment}: {made} of {holes} extra hole(s), step {step:.1f} mm")
+        if hasattr(self, "_relabel_pins"):
+            self._relabel_pins(node)
+        return "; ".join(notes)
+
     def _on_shortening_holes_changed(self):
         """+Holes changed (saw guide parameters): the pin rows follow (the first pin may move to the
         pin step), whichever guide mode is shown."""
-        if self._pin_distribution_manual() or not getattr(self, "_pin_rows_active", False):
+        if self._pin_distribution_manual() or not (getattr(self, "_pin_rows_active", False)
+                                                    or self._pin_rows_in_scene()):
             self._warn_guides_outdated()
             return
         saved = getattr(self, "_guide_mode", "saw")
         self._guide_mode = "reduction"
         try:
-            self._place_pin_rows()
+            note = self._update_shortening_holes_only()       # the pins stay where they are
         finally:
             self._guide_mode = saved
             self._hide_other_mode_objects()
+        self._warn_guides_outdated()
+        if note:
+            self.guide_status.setText("Extra holes: " + note + "\n" + (getattr(self.guide_status, "full_text", "")
+                                                                      or self.guide_status.text))
+
+    def _sync_shortening_boxes_from_scene(self):
+        """+Holes P / D show the extra holes that are in the scene (after a module reload / a loaded scene)."""
+        node = slicer.mrmlScene.GetFirstNodeByName(self.REDUCTION_PIN_MARKS)
+        if node is None:
+            return
+        counts = {"proximal": 0, "distal": 0}
+        for i in range(node.GetNumberOfControlPoints()):
+            segment, kind = self._pin_kind(node, i)
+            if kind == "extra" and segment in counts:
+                counts[segment] += 1
+        for segment, box in (("proximal", getattr(self, "shortening_holes_proximal", None)),
+                             ("distal", getattr(self, "shortening_holes_distal", None))):
+            if box is not None and int(box.value) != counts[segment]:
+                was = box.blockSignals(True)
+                box.setValue(counts[segment])
+                box.blockSignals(was)
+
+    def _pin_rows_in_scene(self):
+        """True if the reduction pin marks come from 'Place pins' (automatic rows) - also after a module
+        reload or with a saved scene, where the session flag is gone."""
+        node = slicer.mrmlScene.GetFirstNodeByName(self.REDUCTION_PIN_MARKS)
+        if node is None:
+            return False
+        for i in range(node.GetNumberOfControlPoints()):
+            kind = (node.GetNthControlPointDescription(i) or "").split("|")
+            if len(kind) == 1 or kind[1] in ("auto", "autofree", "extra"):
+                return True
+        return False
 
     def _hide_other_mode_objects(self):
         """Objects of the guide mode NOT shown (e.g. the reduction pins in the corrected pose while the
@@ -1513,8 +1608,17 @@ class PinsMixin:
         labels = {"reduction": "reduction guide", "saw": "saw guide", "trochlea": "trochlea guide"}
         stale = [labels[m] for m in self.GUIDE_MODES if states.get(m) == "outdated"]
         text = self._strip_guide_state_note(getattr(self.guide_status, "full_text", self.guide_status.text))
+        try:
+            collision = self._mamamia_collision_line() if hasattr(self, "_mamamia_collision_line") else ""
+        except Exception:
+            logging.exception("Doggybone: MaMaMia pin collision check (continuing)")
+            collision = ""
         if self._guide_mode_is_trochlea():
-            text += "\n" + "\n".join(self._guide_lines(states))
+            text += "\n" + "\n".join(self._guide_lines(states)) + collision
+            if collision:
+                self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
+                self.guide_status.setText(text)
+                return
             if stale:
                 self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
                 self.guide_status.setText(text + "\nGUIDES OUTDATED: extrude the trochlea guide again "
@@ -1531,7 +1635,9 @@ class PinsMixin:
         text += "\n" + "\n".join(self._guide_lines(states))
         if spacing_text:
             text += "\n" + spacing_text
-        if spacing_ok is False:
+        text += collision
+        if collision:
+            spacing_ok = False                        # orange like a pin problem
             self.guide_status.setStyleSheet(STATUS_WARN_STYLE)
             self.guide_status.setText(text + (("\nGUIDES OUTDATED: extrude the " + " and the ".join(stale)
                                                + " again") if stale else ""))

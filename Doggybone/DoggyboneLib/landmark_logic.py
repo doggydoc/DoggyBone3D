@@ -565,6 +565,79 @@ def set_bone_surface_provider(provider):
 _follow_suspended = 0
 
 
+
+class AxisLandmark(SimpleLandmark):
+    '''
+    A point that always lies ON the line between two other landmarks (e.g. the condylar axis between
+    the condyle spheres): every click / drag is projected onto that line, so it can only slide along it.
+    default_position: optional callable -> 3D point or None; when the landmark is chosen but not placed
+    yet, it is set there at once (no click) - e.g. where a measurement plane meets the line - and can
+    then be dragged.
+    '''
+    def __init__(self, name, description="", image_path="", line_from=None):
+        super().__init__(name, description, image_path)
+        self.line_from = tuple(line_from or ())
+        self.default_position = None
+        self._projecting = False
+
+    def _sibling(self, name):
+        node = self._markups_node
+        if node is None:
+            return None
+        for i in range(node.GetNumberOfControlPoints()):
+            if node.GetNthControlPointLabel(i) == name and node.GetNthControlPointVisibility(i) \
+                    and node.GetNthControlPointPositionStatus(i) == slicer.vtkMRMLMarkupsNode.PositionDefined:
+                p = [0.0, 0.0, 0.0]
+                node.GetNthControlPointPosition(i, p)
+                return np.array(p, float)
+        return None
+
+    def _projected(self, p):
+        if len(self.line_from) != 2 or p is None:
+            return None
+        a, b = (self._sibling(name) for name in self.line_from)
+        if a is None or b is None or np.linalg.norm(b - a) < 1e-6:
+            return None
+        d = (b - a) / np.linalg.norm(b - a)
+        return a + float(np.dot(np.asarray(p, float) - a, d)) * d
+
+    def _snap_to_line(self):
+        if self._projecting or self._id is None or not self.placed:
+            return
+        p = self.get_position()
+        q = self._projected(p)
+        if q is not None and np.linalg.norm(q - p) > 0.05:
+            self._projecting = True
+            try:
+                self._markups_node.SetNthControlPointPosition(self._id, float(q[0]), float(q[1]), float(q[2]))
+            finally:
+                self._projecting = False
+
+    def _defined_callback(self):
+        # no bone-voxel snap (the axis runs through the joint): straight onto the line
+        self._id = self._markups_node.GetNumberOfControlPoints() - 1
+        self.placed = True
+        self._snap_to_line()
+        self.stop_interaction()
+        self._changed_callback()
+        self.start_interaction()
+
+    def _changed_callback(self, caller=None):
+        self._snap_to_line()
+        super()._changed_callback(caller)
+
+    def start_interaction(self):
+        if not self.placed and placement_allowed() and callable(self.default_position):
+            try:
+                p = self.default_position()
+            except Exception:
+                p = None
+            if p is not None:
+                q = self._projected(p)
+                p = q if q is not None else p
+                self.define(float(p[0]), float(p[1]), float(p[2]))
+        super().start_interaction()
+
 class follow_suspended:
     """with follow_suspended(): ... - percentage points do NOT follow the head / condyles meanwhile
     (loading a scene, importing or transferring landmarks keeps the stored positions)."""

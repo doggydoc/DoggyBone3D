@@ -147,7 +147,7 @@ class CorrectionMixin:
         distal_plane_node = slicer.mrmlScene.GetFirstNodeByName(self._distal_plane_node_name(side, bone))
         if distal_plane_node is None:
             self.correction_status.setText(
-                "Insert the distal plane first ('Insert/update distal plane') - both OWO and "
+                "Create the second plane first ('Create/update SECOND plane from MASTER') - both OWO and "
                 "CWO need it to define the wedge angle and hinge.")
             return
 
