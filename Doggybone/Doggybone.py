@@ -1395,6 +1395,15 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self.export_report_button.clicked.connect(lambda: self.onExportPlanningReport(self.guide_status))
         self.export_report_button.setMinimumHeight(self._reduction_row_height)
         extrude_row.addWidget(self.export_report_button, 3, 0, 1, 2)
+        # last row: the finished guides alone in 3D (no bone, no gizmos) - for checking / screenshots
+        self.guides_only_button = qt.QPushButton("Show finished guides only")
+        self.guides_only_button.setCheckable(True)
+        self.guides_only_button.setToolTip(
+            "Shows only the built saw and reduction guides of this bone in the 3D view - bone, fragments, "
+            "landmarks, planes and gizmos are hidden. Press again to show everything as before.")
+        self.guides_only_button.setMinimumHeight(self._reduction_row_height)
+        self.guides_only_button.toggled.connect(self.onShowGuidesOnly)
+        extrude_row.addWidget(self.guides_only_button, extrude_row.rowCount(), 0, 1, 2)
         extrude_row.setColumnStretch(0, 1)
         extrude_row.setColumnStretch(1, 1)
         extrude_widget = qt.QWidget()

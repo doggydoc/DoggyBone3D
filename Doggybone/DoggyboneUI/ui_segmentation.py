@@ -187,6 +187,7 @@ class SegmentationMixin:
 
     # words for the joint whose head sphere separates the bones (hip)
     HEAD_SPHERE_WORDS = {"head": "femoral head", "other": "pelvis", "bone": "femur", "joint": "hip joint"}
+    HEAD_SPHERE_REACH_MM = 40.0       # the hip rule applies to clicks within this distance of a head sphere
 
     def _femur_head_spheres_and_points(self):
         """([(centre, radius)] of the placed femoral head spheres of both sides,
@@ -228,6 +229,11 @@ class SegmentationMixin:
             world = (ijk @ M.T)[:, :3]
             inside = (np.linalg.norm(world - centre, axis=1) <= radius).reshape(kk.shape)
             head[lo[0]:hi[0], lo[1]:hi[1], lo[2]:hi[2]] |= inside
+        # only a click near the hip concerns the hip joint - a patella / fabella / tibia far from the head
+        # sphere is separated locally (it is still connected to the femur, and through it to the pelvis)
+        seed_world = (M @ np.array([seed[2] + ext[0], seed[1] + ext[2], seed[0] + ext[4], 1.0]))[:3]
+        if all(np.linalg.norm(seed_world - centre) > radius + self.HEAD_SPHERE_REACH_MM for centre, radius in spheres):
+            return None
         if head[seed]:
             words = self.HEAD_SPHERE_WORDS
             return (f"The click lies inside the {words['head']} sphere - click the {words['other']} outside the "

@@ -838,6 +838,92 @@ class GuideBuildMixin:
                      f"{pin['bone_length']:.1f} mm in bone, {best[0] - 0.5 * diameter - 0.5 * guide_logic.SLOT_WIDTH:.1f} mm "
                      f"bone to the nearest kerf.")
 
+    # --- 'Show guides only': the finished saw and reduction guide alone in 3D ----------------------
+    def onShowGuidesOnly(self, checked):
+        """On: only the built saw and reduction guides of the current bone stay visible in the 3D view - no
+        bone, no fragments, no landmarks, planes or gizmos. Off: everything is shown as before."""
+        if not checked:
+            self._restore_guides_only_view()
+            return
+        guides = [node for node in (self._guide_body_node(mode) for mode in ("saw", "reduction")) if node is not None]
+        if not guides:
+            self.guides_only_button.blockSignals(True)
+            self.guides_only_button.setChecked(False)
+            self.guides_only_button.blockSignals(False)
+            self.guide_status.setText("No finished guide of this bone yet - extrude the saw / reduction guide first.")
+            return
+        keep = {node.GetID() for node in guides}
+        stash = []
+        for class_name in ("vtkMRMLModelNode", "vtkMRMLMarkupsNode", "vtkMRMLSegmentationNode"):
+            for node in slicer.util.getNodesByClass(class_name):
+                if node.GetID() in keep:
+                    continue
+                for index in range(node.GetNumberOfDisplayNodes()):
+                    display = node.GetNthDisplayNode(index)
+                    if display is not None and display.GetVisibility():
+                        display.SetVisibility(False)
+                        stash.append(display.GetID())
+        shown = []
+        for node in guides:
+            display = node.GetDisplayNode()
+            if display is not None:
+                shown.append((display.GetID(), display.GetVisibility(), display.GetOpacity()))
+                display.SetVisibility(True)
+                display.SetOpacity(1.0)
+        self._guides_only_stash = (stash, shown)
+        # zoom onto the guides (the camera is put back when the button is released)
+        view = slicer.app.layoutManager().threeDWidget(0).threeDView() if slicer.app.layoutManager() else None
+        if view is not None:
+            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
+            camera = renderer.GetActiveCamera()
+            self._guides_only_camera = (camera.GetPosition(), camera.GetFocalPoint(), camera.GetViewUp(),
+                                        camera.GetParallelScale())
+            bounds = vtk.vtkBoundingBox()
+            for node in guides:
+                bounds.AddBounds(node.GetPolyData().GetBounds())
+            box = [0.0] * 6
+            bounds.GetBounds(box)
+            renderer.ResetCamera(box)
+            renderer.ResetCameraClippingRange()
+            view_node = view.mrmlViewNode()
+            if view_node is not None:                  # no 3D cube and no axis letters either
+                self._guides_only_decor = (view_node.GetID(), view_node.GetBoxVisible(), view_node.GetAxisLabelsVisible())
+                view_node.SetBoxVisible(False)
+                view_node.SetAxisLabelsVisible(False)
+            view.forceRender()
+        self.guide_status.setText(f"Guides only: {len(guides)} guide(s) shown - press the button again to show "
+                                  "everything else.")
+
+    def _restore_guides_only_view(self):
+        stash, shown = getattr(self, "_guides_only_stash", None) or ([], [])
+        self._guides_only_stash = None
+        saved_camera, self._guides_only_camera = getattr(self, "_guides_only_camera", None), None
+        decor, self._guides_only_decor = getattr(self, "_guides_only_decor", None), None
+        if decor is not None:
+            view_node = slicer.mrmlScene.GetNodeByID(decor[0])
+            if view_node is not None:
+                view_node.SetBoxVisible(decor[1])
+                view_node.SetAxisLabelsVisible(decor[2])
+        view = slicer.app.layoutManager().threeDWidget(0).threeDView() if slicer.app.layoutManager() else None
+        if saved_camera is not None and view is not None:
+            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
+            camera = renderer.GetActiveCamera()
+            camera.SetPosition(*saved_camera[0])
+            camera.SetFocalPoint(*saved_camera[1])
+            camera.SetViewUp(*saved_camera[2])
+            camera.SetParallelScale(saved_camera[3])
+            renderer.ResetCameraClippingRange()
+            view.forceRender()
+        for display_id in stash:
+            display = slicer.mrmlScene.GetNodeByID(display_id)
+            if display is not None:
+                display.SetVisibility(True)
+        for display_id, visible, opacity in shown:
+            display = slicer.mrmlScene.GetNodeByID(display_id)
+            if display is not None:
+                display.SetVisibility(visible)
+                display.SetOpacity(opacity)
+
     def _wedge_pin_mode(self):
         box = getattr(self, "guide_wedge_pin", None)
         return box.currentText if box is not None else "Auto"

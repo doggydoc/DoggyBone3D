@@ -377,9 +377,10 @@ class SawMixin:
             slot["label"] = label
             slots.append(slot)
             notes.append(f"{label} {slot['length']:.1f} mm long (bone {slot['bone_width']:.1f} mm)")
-        stop_box = getattr(self, "guide_hinge_stop", None)
-        if stop_box is not None and len(slots) == 2:
-            note = guide_logic.apply_hinge_stop(slots, float(stop_box.value))
+        if len(slots) == 2:
+            # closing wedge: the box is always closed at the hinge side - hinge outside the bone: by a
+            # bridge on top, twice as high as the guide wall (open below towards the bone)
+            note = guide_logic.apply_hinge_stop(slots, bridge_height=2.0 * float(self.guide_thickness.value))
             if note:
                 notes.append(note)
         chosen = self.guide_pin.currentText

@@ -134,6 +134,11 @@ class CorrectionMixin:
 
     def onPreviewCorrection(self):
         self.correction_status.setStyleSheet("")
+        # an open guide panel (saw guide) shows the UNCUT bone and hides the fragments - the preview asked
+        # for here would stay invisible: close it first
+        guide_panel = getattr(self, "_guide_collapsible", None)
+        if guide_panel is not None and not guide_panel.collapsed:
+            guide_panel.collapsed = True
         side = self.osteotomy_side.currentText.lower()
         bone = self.osteotomy_bone.currentText
         is_cwo = self.osteotomy_technique.currentText.startswith("CWO")

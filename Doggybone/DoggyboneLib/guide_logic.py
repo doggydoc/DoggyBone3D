@@ -1538,6 +1538,9 @@ def _pair_end_distance(X, frames):
     return end_lo, end_hi
 
 
+PAIR_MIN_PLATE = 1.5   # mm: thinner plates of the two-cut saw block (along the block) are removed
+
+
 def saw_block_pair(slot_a, slot_b, bone_obb, gap, voxel=0.12, seat_step=0.15, block=False, pins=None):
     """ONE saw block for both cuts (closing wedge): the outer faces of the two blocks are extended until
     they close each other (no crossing plates, no mirrored remnants), the space between the blocks is
@@ -1643,9 +1646,15 @@ def saw_block_pair(slot_a, slot_b, bone_obb, gap, voxel=0.12, seat_step=0.15, bl
         hinge_terms = []
         for slot in slots:
             if "hinge_end" in slot:
-                sign, u_end = slot["hinge_end"]
+                sign, u_end = slot["hinge_end"][:2]
+                bridge_height = slot["hinge_end"][2] if len(slot["hinge_end"]) > 2 else None
                 s_u = (X - np.asarray(slot["centre"], float)) @ np.asarray(slot["u"], float)
-                hinge_terms.append(sign * (s_u - u_end))
+                term = sign * (s_u - u_end)
+                if bridge_height:
+                    # hinge outside the bone: closed only by a bridge across the top of the box (as high as
+                    # the guide wall) - below it, towards the bone, the cut stays open at the hinge
+                    term = np.minimum(term, float(bridge_height) + f_top)
+                hinge_terms.append(term)
             else:
                 hinge_terms.append(np.full(AA.shape, -np.inf))
         # kerfs through the WHOLE block (open at the sides, from the bone to the top) except a SMALL
@@ -1663,6 +1672,17 @@ def saw_block_pair(slot_a, slot_b, bone_obb, gap, voxel=0.12, seat_step=0.15, bl
         else:
             for s_n, h_term in zip(normals_dist, hinge_terms):
                 kerf = np.minimum(kerf, np.maximum(np.maximum(np.abs(s_n) - half, -bridge), h_term))
+        # hinge outside the bone: below the top bridge the cut stays open at the hinge - as a gap twice
+        # as wide as the saw blade around both cutting planes (the planes nearly meet there)
+        for slot in slots:
+            hinge = slot.get("hinge_end")
+            if not hinge or len(hinge) < 3 or not hinge[2]:
+                continue
+            sign, u_end, bridge_height = hinge
+            s_u = (X - np.asarray(slot["centre"], float)) @ np.asarray(slot["u"], float)
+            near_both = np.maximum(np.abs(normals_dist[0]), np.abs(normals_dist[1])) - BLADE_THICKNESS
+            gap_term = np.maximum(np.maximum(near_both, -sign * (s_u - u_end)), float(bridge_height) + f_top)
+            kerf = np.minimum(kerf, gap_term)
         f_u = -np.minimum(end_lo, end_hi)          # block ends = the slot ends (+ corner bridges), per cut
         solid = np.maximum(np.maximum(f_outer, f_u), np.maximum(f_top, seat - b))
         solid = np.maximum(solid, -kerf)
@@ -1672,6 +1692,18 @@ def saw_block_pair(slot_a, slot_b, bone_obb, gap, voxel=0.12, seat_step=0.15, bl
             radial = np.sqrt(np.maximum(np.einsum("...k,...k->...", rel, rel) - along ** 2, 0.0))
             solid = np.maximum(solid, r_pin - radial)
         sdf[:, jb, :] = solid
+    # no thin lamellae: where the underside follows a steep bone flank, columns next to each other reach
+    # down to very different depths - thin plates (thin along the block, e_u) hang down the flank. Every
+    # piece of the block thinner than PAIR_MIN_PLATE along e_u is removed (1-D opening along e_u: the
+    # flat end faces, the kerf faces and the edges of the box stay exact).
+    from scipy.ndimage import binary_opening
+    run = max(3, int(np.ceil(PAIR_MIN_PLATE / voxel)) | 1)
+    solid_mask = sdf < 0.0
+    thin = solid_mask & ~binary_opening(solid_mask, structure=np.ones((1, 1, run), dtype=bool))
+    # only down the bone flank (below the typical seat of the block) - the box above stays untouched
+    flank_level = float(np.percentile(seat[in_w], 50)) if in_w.any() else float(lo[1])
+    thin &= (Bs < flank_level)[None, :, None]
+    sdf[thin] = np.float32(voxel)
     # close the surface at the grid border (a solid truncated there gets a flat face, never a hole)
     sdf[0, :, :] = np.maximum(sdf[0, :, :], voxel)
     sdf[-1, :, :] = np.maximum(sdf[-1, :, :], voxel)
@@ -1744,32 +1776,57 @@ def kerf_hinge_u(slot, other):
     return min(values) if side > 0 else max(values)
 
 
-def apply_hinge_stop(slots, stop):
-    """Closing wedge with the hinge (where the two cutting planes meet) inside the block's length:
-    each kerf ends `stop` mm before the hinge; beyond that the block stays solid, so the frame is
-    closed at the hinge side and the blade cannot cut through the hinge. Changes the slot dicts
-    (u0/u1, ua/ub, length, 'hinge_end') and returns a short note ('' if nothing was changed)."""
+HINGE_STOP_MM = 1.0          # closing wedge: each kerf ends this far before the hinge
+HINGE_CLOSE_REACH_MM = float("inf")   # hinge beyond the end of the block (box sticks out over the bone):
+                                      # that end is closed at any distance
+
+
+def apply_hinge_stop(slots, stop=HINGE_STOP_MM, reach=HINGE_CLOSE_REACH_MM, bridge_height=None):
+    """Closing wedge: the block is CLOSED at its hinge-side end (where the two cutting planes meet).
+    Every kerf ends `stop` mm before the hinge (or at its own end, if the hinge lies beyond it).
+    Hinge INSIDE the bone: beyond the kerf end the block stays solid over its whole height - the blade
+    cannot cut through the hinge. Hinge OUTSIDE the bone (the box sticks out over the bone there; up to
+    `reach` mm): with `bridge_height` the end is closed only by a bridge across the top of the box that
+    high - below it the cut stays open towards the bone; without it the whole end wall stays closed.
+    'Inside the bone' = within the bone width of the slot (slot length minus its margins).
+    Changes the slot dicts (u0/u1, ua/ub, length, 'hinge_end') and returns a short note."""
     good = [s for s in slots if "error" not in s]
     if len(good) != 2 or stop <= 0.0:
         return ""
     notes = []
     for index, slot in enumerate(good):
         u_h = kerf_hinge_u(slot, good[1 - index])
-        if u_h is None or not (float(slot["ua"]) - 2.0 < u_h < float(slot["ub"]) + 2.0):
+        if u_h is None or not (float(slot["ua"]) - reach < u_h < float(slot["ub"]) + reach):
             continue
+        u0, u1 = float(slot["u0"]), float(slot["u1"])
+        margin = max(0.0, 0.5 * ((u1 - u0) - float(slot.get("bone_width", u1 - u0))))
         if u_h > 0.0:
-            end = min(float(slot["u1"]), u_h - stop)
-            if end <= float(slot["u0"]) + 2.0:
+            end = min(u1, u_h - stop)
+            if end <= u0 + 2.0:
                 continue
-            slot["u1"], slot["ub"], slot["hinge_end"] = end, end + BRIDGE_WIDTH, (1.0, end)
+            in_bone = u_h < u1 - margin
+            ub = end + BRIDGE_WIDTH if end < u1 - 0.05 else max(float(slot["ub"]), end + BRIDGE_WIDTH)
+            # the block ends AT the hinge at the latest: beyond it the two cuts cross, the walls swap
+            # sides and the end of the box would shrink to a thin, set-back strip
+            slot["ub"] = max(end + 0.5 * stop, min(ub, u_h))
+            slot["u1"] = end
+            sign = 1.0
         else:
-            end = max(float(slot["u0"]), u_h + stop)
-            if end >= float(slot["u1"]) - 2.0:
+            end = max(u0, u_h + stop)
+            if end >= u1 - 2.0:
                 continue
-            slot["u0"], slot["ua"], slot["hinge_end"] = end, end - BRIDGE_WIDTH, (-1.0, end)
+            in_bone = u_h > u0 + margin
+            ua = end - BRIDGE_WIDTH if end > u0 + 0.05 else min(float(slot["ua"]), end - BRIDGE_WIDTH)
+            slot["ua"] = min(end - 0.5 * stop, max(ua, u_h))         # not beyond the hinge (see above)
+            slot["u0"] = end
+            sign = -1.0
+        bridge = None if in_bone else bridge_height
+        slot["hinge_end"] = (sign, end, bridge)
         slot["length"] = float(slot["u1"]) - float(slot["u0"])
-        notes.append(f"{slot.get('label', 'cut')} ends {stop:.1f} mm before the hinge")
-    return ("Hinge stop: " + ", ".join(notes) + " - frame closed there, the hinge cannot be cut through.") if notes else ""
+        notes.append(f"{slot.get('label', 'cut')}: hinge in the bone, kerf ends {stop:.1f} mm before it" if in_bone
+                     else f"{slot.get('label', 'cut')}: hinge outside the bone, box closed"
+                     + (f" by a {bridge:.1f} mm bridge on top (open below)" if bridge else ""))
+    return ("Hinge side - " + "; ".join(notes)) if notes else ""
 
 
 def hinge_strut(slots, block=None, neck_radius=1.0, neck_height=2.0, bar_width=3.0, bar_thickness=2.0, sink=0.5,
