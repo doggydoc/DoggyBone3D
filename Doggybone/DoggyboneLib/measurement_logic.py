@@ -729,7 +729,7 @@ class AntetorsionMeasurement(BaseMeasurement):
     CORA planes (those are 'Varus/Valgus (CORA)' and 'Pro/Recurvatum (CORA)')."""
     SPHERE_LABELS = ["femur head", "medial femur condyle", "lateral femur condyle"]
     AXIS_LABELS = ["Femoral condylar axis", "Femoral neck axis", "Femoral shaft axis"]
-    LANDMARK_ORDER = ["femur head", "femur neck", "lateral femur condyle", "medial femur condyle",
+    LANDMARK_ORDER = ["femur head", "femoral neck base", "lateral femur condyle", "medial femur condyle",
                       "Femur midpoint 33%", "Femur midpoint 50%"]
 
     def __init__(self):
@@ -761,7 +761,7 @@ class AntetorsionMeasurement(BaseMeasurement):
         # like in the aLDFA measurement - no extension beyond the landmarks.
         self.axes = {
             "Femoral condylar axis": (medial_condyle, lateral_condyle),
-            "Femoral neck axis": (center, point_dict["femur neck"]),
+            "Femoral neck axis": (center, point_dict["femoral neck base"]),
             "Femoral shaft axis": (point_dict["Femur midpoint 50%"], point_dict["Femur midpoint 33%"]),
         }
         # aLDFA from the same landmarks (shaft 33 % / 50 %, condyles) - shown together with the
@@ -771,7 +771,7 @@ class AntetorsionMeasurement(BaseMeasurement):
         self._aldfa = aldfa._measure(point_dict, radius_dict)
         normal = vector_with_two_points(point_dict["Femur midpoint 50%"], point_dict["Femur midpoint 33%"])
         vector_distal_femur = vector_with_two_points(medial_condyle, lateral_condyle)
-        vector_femur_neck = vector_with_two_points(center, point_dict["femur neck"])
+        vector_femur_neck = vector_with_two_points(center, point_dict["femoral neck base"])
         
         vector_distal_femur_proj = project_vector_to_plane_from_normal(normal, vector_distal_femur)
         vector_femur_neck_proj = project_vector_to_plane_from_normal(normal, vector_femur_neck)

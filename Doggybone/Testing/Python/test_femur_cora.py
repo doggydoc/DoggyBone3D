@@ -28,7 +28,7 @@ def femur(aldfa, cora_z=30.0, axis_offset=0.0, anchor=None):
     points = {"medial femur condyle": np.array([-15.0, 0, 0]), "lateral femur condyle": np.array([15.0, 0, 0]),
               "Femur midpoint 33%": cora + 120 * p + shift, "Femur midpoint 50%": cora + 70 * p + shift,
               ANCHOR: cora - 18 * direction(94.0) if anchor is None else np.asarray(anchor, float),
-              "femur head": cora + 160 * p + np.array([-10.0, 5, 0]), "femur neck": cora + 150 * p}
+              "femur head": cora + 160 * p + np.array([-10.0, 5, 0]), "femoral neck base": cora + 150 * p}
     radii = {"medial femur condyle": 9.0, "lateral femur condyle": 9.0, "femur head": 10.0}
     return points, radii, cora
 

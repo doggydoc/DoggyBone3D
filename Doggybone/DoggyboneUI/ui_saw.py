@@ -370,7 +370,9 @@ class SawMixin:
                 diameters.append(diameter)
             slot = guide_logic.plan_slot(bone_points, contour, origin, normal, other,
                                          common_v if common_v is not None else patch_normals[strip].mean(axis=0), gap,
-                                         adjust=self._saw_box_adjustment(label))   # slots: whole cross-section
+                                         adjust=self._saw_box_adjustment(label),   # slots: whole cross-section
+                                         overhang_fraction=guide_logic.SAW_OVERHANG_FRACTION,   # 15 % each side
+                                         kerf_centred=True)        # kerfs cross at the planned hinge
             if "error" in slot:
                 notes.append(f"{label}: {slot['error']}")
                 continue

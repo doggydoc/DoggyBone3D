@@ -915,36 +915,103 @@ class CentroidLandmark(SimpleLandmark):
 
     def _pending_note(self):
         names = " and ".join(", ".join(group) for group in (self.axis_from or ()))
-        return (f" Press 'Update 33 % / 50 %' once {names} are placed - the point then goes to "
+        return (f" It is set automatically once {names} are placed - at "
                 f"{100.0 * float(self.fraction):.0f} % of the bone length.")
 
+    AUTO_DELAY_MS = 600          # after the last change of head / condyles (a drag pauses the update)
+
+    def _group_leader(self):
+        group = getattr(self, "fraction_group", None) or [self]
+        return group[0]
+
     def follow_ends(self):
-        """Called when one of the axis landmarks (head / condyles, their spheres) changes. Cheap: only
-        checks whether the point still lies at its percentage of the length - no cross-sections (those
-        made dragging a condyle sluggish). If not, a note asks for 'Update 33 % / 50 %'."""
-        if not (self.placed and self._id is not None and self.auto_centre and self.fraction is not None):
+        """Called when one of the axis landmarks (head / condyles, their spheres) changes: the percentage
+        points of this bone are set again AUTOMATICALLY - not during a drag (no cross-sections while
+        dragging, they made it sluggish), but once the head / condyles have not changed for
+        AUTO_DELAY_MS. Not placed yet: they are set as soon as head and condyles are there. Centring
+        switched off for the point (callus, implant): it stays where it was set by hand."""
+        if _follow_suspended or not self.auto_centre or self.fraction is None:
             return
-        if _follow_suspended:
+        if self._ends() is None:
             return
-        found = self.length_point()
+        if self.placed and self._id is not None:
+            found = self.length_point()
+            if found is None:
+                return
+            point, _length = found
+            prox, dist = self._ends()[:2]
+            m = (dist - prox) / np.linalg.norm(dist - prox)
+            if abs(float((self.get_position() - point) @ m)) <= 0.3:
+                return                                   # still at its percentage
+        self._group_leader()._schedule_auto()
+
+    def _schedule_auto(self):
+        import qt
+        self._auto_token = getattr(self, "_auto_token", 0) + 1
+        token = self._auto_token
+        qt.QTimer.singleShot(self.AUTO_DELAY_MS, lambda t=token: self._auto_fire(t))
+
+    def _auto_fire(self, token):
+        if token != getattr(self, "_auto_token", 0) or _follow_suspended:
+            return                                       # changed again meanwhile / scene being loaded
+        if self._markups_node is None or not slicer.mrmlScene.IsNodePresent(self._markups_node):
+            return
+        group = [l for l in (getattr(self, "fraction_group", None) or [self]) if l.auto_centre]
+        if not group or group[0]._ends() is None:
+            return
+        if any(not l.placed for l in group) and not placement_allowed():
+            return                                       # new points only while landmarks may be set
+        for landmark in group:
+            try:
+                text = landmark._place_quietly()
+            except Exception:
+                continue
+            landmark._outdated = False
+            landmark.note = "Set automatically. " + text
+            for cb in getattr(landmark, "note_callbacks", []):
+                cb()
+
+    def _place_quietly(self):
+        """Set at the percentage like place_at_fraction, but in the background: the slice views do not
+        jump to it and it does not become the active (selected) landmark - the user goes on working on
+        the head / condyles."""
+        found = self.centred_at_level()
         if found is None:
-            return
-        point, _length = found
-        prox, dist = self._ends()[:2]
-        m = (dist - prox) / np.linalg.norm(dist - prox)
-        off = float((self.get_position() - point) @ m)
-        outdated = abs(off) > 0.3
-        if outdated == getattr(self, "_outdated", False):
-            return
-        self._outdated = outdated
-        if outdated:
-            self.note = (f"Femur head / condyles changed: the point lies {off:+.1f} mm from "
-                         f"{100.0 * float(self.fraction):.0f} % - press 'Update 33 % / 50 %'.")
-        for cb in getattr(self, "note_callbacks", []):
-            cb()
+            return "head / condyles missing."
+        target, length = found
+        self.center_in_slices = lambda *args, **kwargs: None          # no jump of the slice views
+        try:
+            if self.placed and self._id is not None:
+                self._move_to(target)
+                self._changed_callback()
+            else:
+                # another landmark waiting for its click must not take this new point as its own
+                waiting = SimpleLandmark._waiting
+                if waiting is self:
+                    waiting = None
+                if waiting is not None:
+                    waiting._remove_private_observers()
+                try:
+                    self.define(*[float(v) for v in target])
+                    self._markups_node.SetNthControlPointSelected(self._id, False)
+                    self._markups_node.SetNthControlPointLocked(self._id, True)   # unlocked when chosen
+                finally:
+                    if waiting is not None:
+                        waiting.start_interaction()          # it waits for its click again
+        finally:
+            del self.center_in_slices
+        return (f"At {100.0 * float(self.fraction):.0f} % of the bone length ({length:.1f} mm, from the proximal "
+                f"end of the head to the distal end of the condyles). " + self.note)
+
+    def start_interaction(self):
+        # chosen in the list but not placed yet, head and condyles there: set at once (no click needed)
+        if (not self.placed and self.auto_centre and self.fraction is not None and not _follow_suspended
+                and placement_allowed() and self._ends() is not None):
+            self.place_at_fraction()
+        super().start_interaction()
 
     def place_group(self):
-        """'Update 33 % / 50 %': places all percentage points of this bone (fraction_group, set by the
+        """Places all percentage points of this bone (fraction_group, set by the
         panel) at their height, centred. Returns one message."""
         messages = []
         for landmark in getattr(self, "fraction_group", None) or [self]:

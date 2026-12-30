@@ -190,6 +190,7 @@ class GuideBuildMixin:
                         f"MaMaMia pin \u00d8 {sulcus['diameter']:.1f} mm: sleeve built in, "
                         f"{sulcus['bone_length']:.1f} mm in bone.")
                 # slot guide with two cuts: one pin hole (no sleeve) into the wedge - holds the middle piece
+                # (block guide: no wedge pin)
                 if len(slots) == 2 and not block:
                     wedge_pin, wedge_note = self._plan_wedge_pin(slots, pins, gap)
                     if wedge_pin is not None:
@@ -312,7 +313,7 @@ class GuideBuildMixin:
                 self.guide_status.setText(
                     f"Guide extruded: fit gap {gap:.2f} mm, wall {thickness:.1f} mm, {closed}.\n"
                     f"Saw slots {guide_logic.SLOT_WIDTH:.1f} mm (blade {guide_logic.BLADE_THICKNESS:.1f} mm), "
-                    f"kerf inside the wedge: " + ("; ".join(slot_notes) if slot_notes else "none") +
+                    f"kerf centred on the planned plane: " + ("; ".join(slot_notes) if slot_notes else "none") +
                     f".\nPins: {pin}" + (f"\n{pin_note}" if pin_note else "") + (f"\n{label_note}" if label_note else "")
                     + (f"\n{volume_note}" if volume_note else ""))
         finally:
@@ -746,16 +747,13 @@ class GuideBuildMixin:
 
     def _plan_wedge_pin(self, slots, pins, gap):
         """Pin hole (bore only, no sleeve) through the middle piece of a two-slot saw guide into the bone
-        wedge between the cuts: same diameter as the other pins, parallel to both cut planes. It
+        wedge between the cuts: same diameter as the other pins, perpendicular to the top of the saw box and
+        parallel to the master cutting plane, through the centre of mass of the bone wedge. It
         must lie completely in the wedge (pin radius + half kerf + WEDGE_PIN_MARGIN from both cutting
         planes over its whole length in the bone) - otherwise it is left out (wedge too small).
-        'Wedge pin' field: Auto = position searched automatically; Manual = through the point 'W' that
-        the user moved (warning if it comes too close to a kerf); Off = no wedge pin.
+        Fully automatic (no setting): if the wedge is too thin there, there is no wedge pin.
         -> (pin or None, note)"""
-        mode = self._wedge_pin_mode()
-        if mode == "Off":
-            self._set_wedge_pin_marker(None)
-            return None, "Wedge pin: off."
+        self._set_wedge_pin_marker(None)          # no hand-placed point any more (removes an old 'W')
         side = self.osteotomy_side.currentText.lower()
         direction, _shaft, _across, error = self._guide_direction_frame(side, self.osteotomy_bone.currentText)
         if error:
@@ -773,87 +771,78 @@ class GuideBuildMixin:
         n = [guide_logic.unit(np.asarray(s["normal"], float)) for s in good]
         mid = 0.5 * (c[0] + c[1])
         sides = [np.sign(float(np.dot(mid - c[k], n[k]))) or 1.0 for k in range(2)]
-        # parallel to BOTH cut planes (like the other pins, which are parallel to their own cut): along the
-        # line where the two planes meet, pointing to the guide side. Only if that line runs nearly along
-        # the bone surface: parallel to the master plane instead (guide direction projected into it).
-        hinge = np.cross(n[0], n[1])
-        direction = guide_logic.unit(np.asarray(direction, float))
-        if np.linalg.norm(hinge) > 1e-6 and abs(float(np.dot(guide_logic.unit(hinge), direction))) > 0.5:
-            hinge = guide_logic.unit(hinge)
-            direction = hinge if float(np.dot(hinge, direction)) > 0.0 else -hinge
-        else:
-            master = self.reference_plane_selector.currentText.lower()
-            k = next((i for i, s in enumerate(good) if s.get("label") == master), 0)
-            projected = direction - float(np.dot(direction, n[k])) * n[k]
-            if np.linalg.norm(projected) > 1e-6:
-                direction = guide_logic.unit(projected)
+        # direction: perpendicular to the top of the saw box and parallel to ONE cutting plane (the master
+        # plane) = that slot's saw direction v (pointing to the guide side)
+        master = self.reference_plane_selector.currentText.lower()
+        k = next((i for i, s_ in enumerate(good) if s_.get("label") == master), 0)
+        j = 1 - k
+        direction = guide_logic.unit(np.asarray(good[k]["v"], float))
+        u_k = guide_logic.unit(np.asarray(good[k]["u"], float))
         need = 0.5 * diameter + 0.5 * guide_logic.SLOT_WIDTH + self.WEDGE_PIN_MARGIN
-        u = guide_logic.unit(np.asarray(good[0]["u"], float) + np.sign(float(np.dot(good[0]["u"], good[1]["u"])) or 1.0)
-                             * np.asarray(good[1]["u"], float))
         bone_to_kerf = lambda clearance: clearance - 0.5 * diameter - 0.5 * guide_logic.SLOT_WIDTH
 
         def clearance_of(pin):
             ends = (np.asarray(pin["entry"], float), np.asarray(pin["far"], float))
-            return min(sides[k] * float(np.dot(e - c[k], n[k])) for k in range(2) for e in ends)
+            return min(sides[m] * float(np.dot(e - c[m], n[m])) for m in range(2) for e in ends)
 
-        manual_point = self._wedge_pin_marker_position() if mode == "Manual" else None
-        if manual_point is not None:
-            pin = guide_logic.plan_pin(obb, manual_point, direction, diameter, gap)
-            if "error" in pin:
-                return None, "WARNING: wedge pin W (manual) misses the bone - move the point 'W' onto the wedge."
-            clearance = clearance_of(pin)
-            pin["label"], pin["segment"], pin["no_sleeve"] = "W", "wedge", True
-            self._set_wedge_pin_marker(pin)
-            if clearance < need:
-                return pin, (f"WARNING: wedge pin W (manual) only {max(bone_to_kerf(clearance), 0.0):.1f} mm bone "
-                             f"to the nearest kerf (at least {self.WEDGE_PIN_MARGIN:.1f} mm) - it may run into the "
-                             f"saw cut; move 'W' towards the middle of the wedge.")
-            return pin, (f"Wedge pin W (manual): \u00d8 {diameter:.1f} mm hole without sleeve into the wedge, "
-                         f"{pin['bone_length']:.1f} mm in bone, {bone_to_kerf(clearance):.1f} mm bone to the "
-                         f"nearest kerf.")
-        best, widest = None, None
-        for t in (0.0, -3.0, 3.0, -6.0, 6.0, -9.0, 9.0):
-            pin = guide_logic.plan_pin(obb, mid + t * u, direction, diameter, gap)
-            if "error" in pin:
-                continue
-            ends = (np.asarray(pin["entry"], float), np.asarray(pin["far"], float))
-            clearance = min(sides[k] * float(np.dot(e - c[k], n[k])) for k in range(2) for e in ends)
-            if widest is None or clearance > widest[0]:
-                widest = (clearance, pin)
-            # of the positions that fit the wedge: the longest hold in the bone
-            if clearance >= need and (best is None or pin["bone_length"] > best[1]["bone_length"]):
-                best = (clearance, pin)
-        if best is None:
-            best = widest
-        if best is None or best[0] < need:
-            have = 0.0 if best is None else max(best[0], 0.0)
-            # the point 'W' stays offered (at the best position found) - it can be set by hand ('Manual')
-            self._set_wedge_pin_marker(best[1] if best is not None else None, built=False)
-            return None, (f"Wedge pin: left out - the wedge is too small for a Ø {diameter:.1f} mm pin "
-                          f"({have:.1f} of {need:.1f} mm from the kerfs). Drag 'W' to set it by hand.")
-        pin = best[1]
+        def wedge_centre(u_value):
+            """Point at u_value along the master kerf, half-way between the two cutting planes."""
+            p0 = c[k] + u_value * u_k
+            d_j = sides[j] * float(np.dot(p0 - c[j], n[j]))
+            denom = 1.0 - sides[k] * sides[j] * float(np.dot(n[k], n[j]))
+            shift = d_j / denom if abs(denom) > 1e-6 else 0.5 * d_j
+            return p0 + shift * sides[k] * n[k]
+
+        # exactly in the middle of the wedge: through the centre of mass of the bone wedge between the two
+        # cuts - nowhere else: if the wedge is too thin there, the wedge pin is left out
+        centre, _volume = guide_logic.wedge_centroid(bone, good)
+        if centre is None:            # wedge not measurable: half-way along the cut, centred between the cuts
+            centre = wedge_centre(0.5 * (float(good[k]["u0"]) + float(good[k]["u1"])))
+        pin = guide_logic.plan_pin(obb, centre, direction, diameter, gap)
+        if "error" in pin:
+            return None, "Wedge pin: left out - it would miss the bone in the middle of the wedge."
+        clearance = clearance_of(pin)
+        if clearance < need:
+            return None, (f"Wedge pin: left out - the wedge is too thin in its middle for a "
+                          f"\u00d8 {diameter:.1f} mm pin ({max(bone_to_kerf(clearance), 0.0):.1f} mm bone to the "
+                          f"kerfs, at least {self.WEDGE_PIN_MARGIN:.1f} mm needed).")
         pin["label"], pin["segment"], pin["no_sleeve"] = "W", "wedge", True
-        self._set_wedge_pin_marker(pin)
-        return pin, (f"Wedge pin W: Ø {diameter:.1f} mm hole without sleeve into the wedge, "
-                     f"{pin['bone_length']:.1f} mm in bone, {best[0] - 0.5 * diameter - 0.5 * guide_logic.SLOT_WIDTH:.1f} mm "
-                     f"bone to the nearest kerf.")
+        return pin, (f"Wedge pin W: \u00d8 {diameter:.1f} mm hole without sleeve, through the middle (centre of "
+                     f"mass) of the wedge, perpendicular to the box top and parallel to the "
+                     f"{good[k].get('label', 'master')} cut, {pin['bone_length']:.1f} mm in bone, "
+                     f"{bone_to_kerf(clearance):.1f} mm bone to the nearest kerf.")
 
-    # --- 'Show guides only': the finished saw and reduction guide alone in 3D ----------------------
+    # --- 'Show guides': the finished saw and reduction guide side by side, nothing else ---------------
     def onShowGuidesOnly(self, checked):
-        """On: only the built saw and reduction guides of the current bone stay visible in the 3D view - no
-        bone, no fragments, no landmarks, planes or gizmos. Off: everything is shown as before."""
+        """On: two 3D views side by side (no slice views) - left the saw (cutting) guide, right the reduction guide of the
+        current bone, each alone (no bone, fragments, landmarks, planes, gizmos, 3D cube or axis letters)
+        and zoomed onto it, so the two guides do not overlap. Off: layout, visibility and cameras as before."""
         if not checked:
             self._restore_guides_only_view()
             return
-        guides = [node for node in (self._guide_body_node(mode) for mode in ("saw", "reduction")) if node is not None]
-        if not guides:
+        saw, reduction = self._guide_body_node("saw"), self._guide_body_node("reduction")
+        for node in (saw, reduction):           # left over from an interrupted split view: back to all views
+            if node is not None and node.GetDisplayNode() is not None:
+                node.GetDisplayNode().RemoveAllViewNodeIDs()
+        if saw is None and reduction is None:
             self.guides_only_button.blockSignals(True)
             self.guides_only_button.setChecked(False)
             self.guides_only_button.blockSignals(False)
             self.guide_status.setText("No finished guide of this bone yet - extrude the saw / reduction guide first.")
             return
+        compare = getattr(self, "compare_views_checkbox", None)
+        if compare is not None and compare.checked:
+            compare.checked = False                    # the compare mode has its own split of the views
+        layout_manager = slicer.app.layoutManager()
+        state = dict(layout=layout_manager.layout, hidden=[], views={}, decor=[], cameras=[])
+        main_camera = layout_manager.threeDWidget(0).threeDView().renderWindow().GetRenderers().GetFirstRenderer() \
+            .GetActiveCamera()
+        direction = np.subtract(main_camera.GetFocalPoint(), main_camera.GetPosition())
+        view_up = main_camera.GetViewUp()
+        layout_manager.setLayout(self._guides_layout_id())
+        slicer.app.processEvents()
+        guides = [node for node in (saw, reduction) if node is not None]
         keep = {node.GetID() for node in guides}
-        stash = []
         for class_name in ("vtkMRMLModelNode", "vtkMRMLMarkupsNode", "vtkMRMLSegmentationNode"):
             for node in slicer.util.getNodesByClass(class_name):
                 if node.GetID() in keep:
@@ -862,122 +851,108 @@ class GuideBuildMixin:
                     display = node.GetNthDisplayNode(index)
                     if display is not None and display.GetVisibility():
                         display.SetVisibility(False)
-                        stash.append(display.GetID())
-        shown = []
-        for node in guides:
+                        state["hidden"].append(display.GetID())
+        # left / right = 3D views '1' / '2' (the widget index does not follow the position on screen)
+        widgets = sorted((layout_manager.threeDWidget(k) for k in range(layout_manager.threeDViewCount)),
+                         key=lambda wd: wd.mrmlViewNode().GetLayoutName())
+        for index, node in enumerate((saw, reduction)):
+            widget = widgets[index] if index < len(widgets) else None
+            if widget is None:
+                continue
+            view, view_node = widget.threeDView(), widget.mrmlViewNode()
+            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
+            camera = renderer.GetActiveCamera()
+            state["cameras"].append((view_node.GetID(), camera.GetPosition(), camera.GetFocalPoint(), camera.GetViewUp(),
+                                     camera.GetParallelScale()))
+            state["decor"].append((view_node.GetID(), view_node.GetBoxVisible(), view_node.GetAxisLabelsVisible()))
+            view_node.SetBoxVisible(False)
+            view_node.SetAxisLabelsVisible(False)
+            if node is None:
+                continue
             display = node.GetDisplayNode()
             if display is not None:
-                shown.append((display.GetID(), display.GetVisibility(), display.GetOpacity()))
+                state["views"][display.GetID()] = ([], display.GetVisibility(), display.GetOpacity())
+                display.RemoveAllViewNodeIDs()
+                display.AddViewNodeID(view_node.GetID())     # this guide only in its own view
                 display.SetVisibility(True)
                 display.SetOpacity(1.0)
-        self._guides_only_stash = (stash, shown)
-        # zoom onto the guides (the camera is put back when the button is released)
-        view = slicer.app.layoutManager().threeDWidget(0).threeDView() if slicer.app.layoutManager() else None
-        if view is not None:
-            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
-            camera = renderer.GetActiveCamera()
-            self._guides_only_camera = (camera.GetPosition(), camera.GetFocalPoint(), camera.GetViewUp(),
-                                        camera.GetParallelScale())
-            bounds = vtk.vtkBoundingBox()
-            for node in guides:
-                bounds.AddBounds(node.GetPolyData().GetBounds())
-            box = [0.0] * 6
-            bounds.GetBounds(box)
-            renderer.ResetCamera(box)
+            # same viewing direction in both views, zoomed onto the guide
+            bounds = node.GetPolyData().GetBounds()
+            centre = [0.5 * (bounds[2 * k] + bounds[2 * k + 1]) for k in range(3)]
+            camera.SetFocalPoint(*centre)
+            camera.SetPosition(*(np.asarray(centre) - direction))
+            camera.SetViewUp(*view_up)
+            renderer.ResetCamera(bounds)
             renderer.ResetCameraClippingRange()
-            view_node = view.mrmlViewNode()
-            if view_node is not None:                  # no 3D cube and no axis letters either
-                self._guides_only_decor = (view_node.GetID(), view_node.GetBoxVisible(), view_node.GetAxisLabelsVisible())
-                view_node.SetBoxVisible(False)
-                view_node.SetAxisLabelsVisible(False)
             view.forceRender()
-        self.guide_status.setText(f"Guides only: {len(guides)} guide(s) shown - press the button again to show "
-                                  "everything else.")
+        self._guides_only_state = state
+        missing = [name for name, node in (("saw guide", saw), ("reduction guide", reduction)) if node is None]
+        self.guide_status.setText("Guides: left the saw guide, right the reduction guide"
+                                  + (f" ({', '.join(missing)} not built yet)" if missing else "")
+                                  + " - press the button again for the normal view.")
+
+    GUIDES_LAYOUT_ID = 5871          # own layout: the two 3D views '1' | '2' side by side, no slice views
+    GUIDES_LAYOUT_XML = (
+        '<layout type="horizontal">'
+        '<item><view class="vtkMRMLViewNode" singletontag="1"><property name="viewlabel" action="default">1</property></view></item>'
+        '<item><view class="vtkMRMLViewNode" singletontag="2"><property name="viewlabel" action="default">2</property></view></item>'
+        '</layout>')
+
+    def _guides_layout_id(self):
+        layout_node = slicer.app.layoutManager().layoutLogic().GetLayoutNode()
+        if not layout_node.IsLayoutDescription(self.GUIDES_LAYOUT_ID):
+            layout_node.AddLayoutDescription(self.GUIDES_LAYOUT_ID, self.GUIDES_LAYOUT_XML)
+        return self.GUIDES_LAYOUT_ID
 
     def _restore_guides_only_view(self):
-        stash, shown = getattr(self, "_guides_only_stash", None) or ([], [])
-        self._guides_only_stash = None
-        saved_camera, self._guides_only_camera = getattr(self, "_guides_only_camera", None), None
-        decor, self._guides_only_decor = getattr(self, "_guides_only_decor", None), None
-        if decor is not None:
-            view_node = slicer.mrmlScene.GetNodeByID(decor[0])
-            if view_node is not None:
-                view_node.SetBoxVisible(decor[1])
-                view_node.SetAxisLabelsVisible(decor[2])
-        view = slicer.app.layoutManager().threeDWidget(0).threeDView() if slicer.app.layoutManager() else None
-        if saved_camera is not None and view is not None:
-            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
-            camera = renderer.GetActiveCamera()
-            camera.SetPosition(*saved_camera[0])
-            camera.SetFocalPoint(*saved_camera[1])
-            camera.SetViewUp(*saved_camera[2])
-            camera.SetParallelScale(saved_camera[3])
-            renderer.ResetCameraClippingRange()
-            view.forceRender()
-        for display_id in stash:
+        state, self._guides_only_state = getattr(self, "_guides_only_state", None), None
+        if not state:
+            return
+        layout_manager = slicer.app.layoutManager()
+        for display_id, (view_ids, visible, opacity) in state["views"].items():
+            display = slicer.mrmlScene.GetNodeByID(display_id)
+            if display is not None:
+                # the guides belong to every view again (the split must never stick - e.g. when the module was
+                # reloaded while the two views were shown); the compare mode sets its own views below
+                display.RemoveAllViewNodeIDs()
+                display.SetVisibility(visible)
+                display.SetOpacity(opacity)
+        for display_id in state["hidden"]:
             display = slicer.mrmlScene.GetNodeByID(display_id)
             if display is not None:
                 display.SetVisibility(True)
-        for display_id, visible, opacity in shown:
-            display = slicer.mrmlScene.GetNodeByID(display_id)
-            if display is not None:
-                display.SetVisibility(visible)
-                display.SetOpacity(opacity)
-
-    def _wedge_pin_mode(self):
-        box = getattr(self, "guide_wedge_pin", None)
-        return box.currentText if box is not None else "Auto"
+        for view_id, box, labels in state["decor"]:
+            view_node = slicer.mrmlScene.GetNodeByID(view_id)
+            if view_node is not None:
+                view_node.SetBoxVisible(box)
+                view_node.SetAxisLabelsVisible(labels)
+        layout_manager.setLayout(state["layout"])
+        slicer.app.processEvents()
+        if hasattr(self, "_apply_compare_views"):
+            self._apply_compare_views()               # compare mode on: its own split of the views again
+        widgets = {layout_manager.threeDWidget(k).mrmlViewNode().GetID(): layout_manager.threeDWidget(k)
+                   for k in range(layout_manager.threeDViewCount)}
+        for view_id, position, focal, up, scale in state["cameras"]:
+            if view_id not in widgets:
+                continue
+            view = widgets[view_id].threeDView()
+            renderer = view.renderWindow().GetRenderers().GetFirstRenderer()
+            camera = renderer.GetActiveCamera()
+            camera.SetPosition(*position)
+            camera.SetFocalPoint(*focal)
+            camera.SetViewUp(*up)
+            camera.SetParallelScale(scale)
+            renderer.ResetCameraClippingRange()
+            view.forceRender()
 
     def _wedge_pin_node_name(self):
         return self._mode_name("Doggybone wedge pin", "saw")
 
-    def _wedge_pin_marker_position(self):
+    def _set_wedge_pin_marker(self, pin=None, built=True):
+        """The wedge pin is fully automatic - a point 'W' of an older scene (hand placement) is removed."""
         node = slicer.mrmlScene.GetFirstNodeByName(self._wedge_pin_node_name())
-        if node is None or node.GetNumberOfControlPoints() == 0:
-            return None
-        return np.array(node.GetNthControlPointPositionWorld(0), float)
-
-    def _set_wedge_pin_marker(self, pin, built=True):
-        """Point 'W' on the guide over the wedge pin - drag it to place the pin by hand (switches the
-        'Wedge pin' field to Manual and rebuilds the guide). pin None: no point."""
-        name = self._wedge_pin_node_name()
-        node = slicer.mrmlScene.GetFirstNodeByName(name)
-        if pin is None:
-            if node is not None:
-                node.RemoveAllControlPoints()
-            return
-        if node is None:
-            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsFiducialNode", name)
-            node.CreateDefaultDisplayNodes()
-            display = node.GetDisplayNode()
-            display.SetSelectedColor(1.0, 0.5, 0.1)
-            display.SetColor(1.0, 0.5, 0.1)
-            display.SetGlyphScale(1.8)
-            display.SetTextScale(2.5)
-        # (re)attach the observer to THIS widget (after a module reload the old one is dropped)
-        node.RemoveObservers(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent)
-        node.AddObserver(slicer.vtkMRMLMarkupsNode.PointEndInteractionEvent,
-                         lambda _caller, _event: self._on_wedge_pin_moved())
-        node.SetLocked(False)
-        axis = guide_logic.unit(np.asarray(pin["axis"], float))
-        lift = float(self.guide_gap.value) + float(self.guide_thickness.value) + 0.3     # on the guide surface
-        p = np.asarray(pin["entry"], float) + lift * axis
-        wasModifying = node.StartModify()
-        node.RemoveAllControlPoints()
-        index = node.AddControlPointWorld(vtk.vtkVector3d(*p))
-        node.SetNthControlPointLabel(index, "W" if built else "W (not built)")
-        node.EndModify(wasModifying)
-        if node.GetDisplayNode() is not None:
-            node.GetDisplayNode().SetVisibility(True)
-
-    def _on_wedge_pin_moved(self):
-        box = getattr(self, "guide_wedge_pin", None)
-        if box is None:
-            return
-        if box.currentText != "Manual":
-            box.setCurrentText("Manual")                  # the combo signal rebuilds the guide
-        else:
-            self._refresh_guide_body_if_present()
+        if node is not None:
+            node.RemoveAllControlPoints()
 
     def _guide_nodes_of_mode(self, mode):
         saved = getattr(self, "_guide_mode", "saw")
@@ -1280,7 +1255,8 @@ class GuideBuildMixin:
             if isinstance(widget, qt.QSlider):
                 widget.setContentsMargins(0, 0, 0, gap)
             elif widget is not None and widget.layout() is not None and widget.className() == "QWidget":
-                margins = widget.layout().contentsMargins()
+                margins = widget.layout().contentsMargins
+                margins = margins() if callable(margins) else margins     # PythonQt: property or method
                 widget.layout().setContentsMargins(margins.left(), margins.top(), margins.right(), gap)
 
         def spacing(layout):
@@ -1427,8 +1403,10 @@ class GuideBuildMixin:
                 form = next((layout.itemAt(i).layout() for i in range(layout.count())
                              if layout.itemAt(i).layout() is not None), None)
                 if form is not None and form.hasHeightForWidth() and form.geometry().width() > 0:
+                    margins = layout.contentsMargins
+                    margins = margins() if callable(margins) else margins     # PythonQt: property or method
                     height = max(height, form.geometry().y() + form.heightForWidth(form.geometry().width())
-                                 + layout.contentsMargins().bottom())
+                                 + margins.bottom())
                 box.setMinimumHeight(height)
             box.layout().activate()
         except ValueError:

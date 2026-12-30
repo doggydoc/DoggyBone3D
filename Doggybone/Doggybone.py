@@ -1210,12 +1210,6 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
                                     "Block: no slot - the guide ends exactly at the cutting plane and the blade "
                                     "runs along its flat face. Closing wedge: the whole wedge between the two "
                                     "faces stays open. Smaller guide, easier to use on small bones.")
-        self.guide_wedge_pin = combo(["Auto", "Manual", "Off"], "Auto",
-                                     "Saw guide with two slots: pin hole (no sleeve) into the bone wedge that holds "
-                                     "the middle piece.\nAuto: position searched automatically (left out if the wedge "
-                                     "is too small).\nManual: drag the orange point 'W' in the 3D view - the pin goes "
-                                     "through it (dragging 'W' switches to Manual by itself).\nOff: no wedge pin.")
-        guide_fields.append(("Wedge pin", self.guide_wedge_pin))
         guide_fields.append(("Saw guide", self.guide_saw_type))
         self.guide_pin = combo(["Auto (bone size)", "1.0 mm", "1.2 mm", "1.6 mm", "1.8 mm", "2.0 mm"], "Auto (bone size)",
                                "Fixation pin diameter. Auto: bone up to 15 mm -> 1.2 mm, larger -> 1.6 mm.\n"
@@ -1379,13 +1373,28 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         for index, button in enumerate((self._guide_tool_buttons["trim"], self.guide_undo_trim_button)):
             button.setMinimumWidth(60)
             extrude_row.addWidget(button, 1, index)
-        export_row = qt.QHBoxLayout()
+        export_row = qt.QGridLayout()               # grey buttons: two rows of two
         export_row.setContentsMargins(0, 0, 0, 0)
-        export_row.setSpacing(6)
-        for button in (self.guide_export_button, self.guide_export_bone_button, self.export_corrected_bone_button):
+        export_row.setHorizontalSpacing(6)
+        export_row.setVerticalSpacing(4)
+        # 'Show guides': the finished saw guide (left) and reduction guide (right) in two 3D views, alone
+        self.guides_only_button = qt.QPushButton("Show guides")
+        self.guides_only_button.setCheckable(True)
+        self.guides_only_button.setToolTip(
+            "Two 3D views side by side: left the finished saw (cutting) guide, right the reduction guide of this "
+            "bone - each alone, without bone, landmarks, planes or gizmos, so they do not overlap. Press again for "
+            "the normal view.")
+        self.guides_only_button.setStyleSheet(self.guide_export_button.styleSheet
+                                              + "QPushButton:checked { background-color: #4a5568; }")
+        self.guides_only_button.toggled.connect(self.onShowGuidesOnly)
+        for index, button in enumerate((self.guides_only_button, self.guide_export_button,
+                                        self.guide_export_bone_button, self.export_corrected_bone_button)):
             button.setSizePolicy(qt.QSizePolicy.Ignored, qt.QSizePolicy.Fixed)
             button.setMinimumWidth(60)
-            export_row.addWidget(button, 1)
+            button.setMinimumHeight(self._reduction_row_height)
+            export_row.addWidget(button, index // 2, index % 2)
+        export_row.setColumnStretch(0, 1)
+        export_row.setColumnStretch(1, 1)
         extrude_row.addLayout(export_row, 2, 0, 1, 2)
         self.export_report_button = qt.QPushButton("Export planning report (PDF)...")
         self.export_report_button.setToolTip(
@@ -1395,15 +1404,6 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
         self.export_report_button.clicked.connect(lambda: self.onExportPlanningReport(self.guide_status))
         self.export_report_button.setMinimumHeight(self._reduction_row_height)
         extrude_row.addWidget(self.export_report_button, 3, 0, 1, 2)
-        # last row: the finished guides alone in 3D (no bone, no gizmos) - for checking / screenshots
-        self.guides_only_button = qt.QPushButton("Show finished guides only")
-        self.guides_only_button.setCheckable(True)
-        self.guides_only_button.setToolTip(
-            "Shows only the built saw and reduction guides of this bone in the 3D view - bone, fragments, "
-            "landmarks, planes and gizmos are hidden. Press again to show everything as before.")
-        self.guides_only_button.setMinimumHeight(self._reduction_row_height)
-        self.guides_only_button.toggled.connect(self.onShowGuidesOnly)
-        extrude_row.addWidget(self.guides_only_button, extrude_row.rowCount(), 0, 1, 2)
         extrude_row.setColumnStretch(0, 1)
         extrude_row.setColumnStretch(1, 1)
         extrude_widget = qt.QWidget()
@@ -1481,7 +1481,7 @@ class DoggyboneWidget(LimbBarMixin, CombinedCorrectionMixin, ReportMixin, Trochl
 
     # landmarks inside each bone that seed its separation (shaft / head - not the joint surfaces)
     SPLIT_SEED_LANDMARKS = {
-        "Femur": ("femur head", "femur neck", "Femur midpoint 33%", "Femur midpoint 50%"),
+        "Femur": ("femur head", "femoral neck base", "Femur midpoint 33%", "Femur midpoint 50%"),
         "Tibia": ("proximal tibia midpoint", "distal tibia midpoint"),
     }
 
@@ -2996,8 +2996,8 @@ class MeasurementsPanel(qt.QWidget):
         self.landmarks = deepcopy(LANDMARKS if landmark_set is None else landmark_set)
         for landmark in self.landmarks:
             landmark.set_markups_node_id(self.markup_node_id)
-        # percentage points (femur midpoint 33 % / 50 %): when head / condyles change, a note asks for
-        # 'Update 33 % / 50 %' (placed together on that button - no live re-centring while dragging)
+        # percentage points (femur midpoint 33 % / 50 %): set automatically from head / condyles, and set
+        # again shortly after these change (not during a drag) - see CentroidLandmark.follow_ends
         by_name = {landmark.name: landmark for landmark in self.landmarks}
         fraction_points = [l for l in self.landmarks if getattr(l, "fraction", None) is not None]
         for landmark in fraction_points:
@@ -3832,7 +3832,8 @@ class LandmarkWidget(qt.QWidget):
                     "Sets both femur midpoints at 33 % and 50 % of the femoral length, measured from the "
                     "proximal end of the femoral head (head sphere) to the distal end of the condyles "
                     "(condyle spheres), each centred in its cross-section. Needs the femur head and both "
-                    "condyle spheres. Press it again after changing the head or the condyles.")
+                    "condyle spheres. Normally not needed: both points are set automatically as soon as head and "
+                    "condyles are placed, and again whenever these change.")
                 self.fraction_button.clicked.connect(self._on_place_at_fraction)
                 row.addWidget(self.fraction_button)
             row_widget = qt.QWidget()
@@ -4029,7 +4030,7 @@ class DoggyboneTest(ScriptedLoadableModuleTest):
         panel = widget.right_panel if side == "right" else widget.left_panel
         node = slicer.mrmlScene.GetNodeByID(panel.markup_node_id)
         landmarks = {l.name: l for l in panel.landmarks}
-        points = {"femur head": ((0, 0, 200), 10.0), "femur neck": ((4, 0, 188), None),
+        points = {"femur head": ((0, 0, 200), 10.0), "femoral neck base": ((4, 0, 188), None),
                   "Femur midpoint 33%": ((0, 0, 140), None), "Femur midpoint 50%": ((0, 0, 80), None),
                   "medial femur condyle": ((-12, 0, 12), 9.0), "lateral femur condyle": ((12, 0, lateral_z), 9.0)}
         for name, (position, radius) in points.items():

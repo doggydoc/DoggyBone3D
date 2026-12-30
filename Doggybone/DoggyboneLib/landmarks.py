@@ -85,14 +85,14 @@ LANDMARKS = [
                    "Place the center inside the lateral condyle, then adjust the sphere's radius until it best matches the condyle surface.",
                    r"Resources/descriptions/lateralfemurcondyle.png"),
     CentroidLandmark('Femur midpoint 33%',
-                     "Midpoint of the femoral diaphysis at 33 % of the femoral length from proximal. 'Update 33 % / "
-                     "50 %' places it from the femoral head and condyle spheres; a manual click only gives the height "
-                     "- the point is centred in the cross-section.",
+                     "Midpoint of the femoral diaphysis at 33 % of the femoral length from proximal. Set "
+                     "AUTOMATICALLY from the femoral head and condyle spheres (and again when these change), centred "
+                     "in the cross-section - no click needed.",
                      r"Resources/descriptions/proxfemurmidpoint.png", axis_from=FEMUR_AXIS, fraction=0.33),
     CentroidLandmark('Femur midpoint 50%',
-                     "Midpoint of the femoral diaphysis at 50 % of the femoral length (mid-femur). 'Update 33 % / 50 "
-                     "%' places it from the femoral head and condyle spheres; a manual click only gives the height - "
-                     "the point is centred in the cross-section.",
+                     "Midpoint of the femoral diaphysis at 50 % of the femoral length (mid-femur). Set "
+                     "AUTOMATICALLY from the femoral head and condyle spheres (and again when these change), centred "
+                     "in the cross-section - no click needed.",
                      r"Resources/descriptions/distfemurmidpoint.png", axis_from=FEMUR_AXIS, fraction=0.50),
     SimpleLandmark('Femur distal metaphysis',
                    "OPTIONAL - set by hand in the centre of the distal metaphysis, just proximal of the trochlear "
@@ -104,8 +104,12 @@ LANDMARKS = [
                  "it stays on the condylar axis and moves the blue plane and the frontal CORA with it. Delete it "
                  "to return the plane to the metaphysis point.",
                  r"", line_from=("medial femur condyle", "lateral femur condyle")),
-    SimpleLandmark('femur neck', 
-                   "Choose the center of the proximal femoral metaphysis on the height of the highest elevation of the lesser trochanter.", 
+    SimpleLandmark('femoral neck base',
+                   "Second point of the femoral neck axis (from the head centre): in the MIDDLE OF THE TROCHANTERIC "
+                   "(INTERTROCHANTERIC) FOSSA, on the bone, directly proximal of the neck base centre (the centre of "
+                   "the proximal metaphysis at the height of the highest elevation of the lesser trochanter). Note: "
+                   "the published neck base centre (Bruehschwein et al. 2022) is that metaphysis centre itself - "
+                   "antetorsion values are not directly comparable with it.",
                    r"Resources/descriptions/femurneck.png"),
     SphereLandmark('femur head',
                    "Place the center inside the femoral head, then adjust the sphere's radius until it best matches the articular surface.",
@@ -114,7 +118,7 @@ LANDMARKS = [
 
 # Earlier names of landmarks -> current name. Saved scenes and exported landmark files that still use
 # an old name are recognised (see DoggyboneWidget._relink_existing_landmarks and the CSV import).
-LEGACY_LANDMARK_NAMES = {"Femur midpoint 30%": "Femur midpoint 33%"}
+LEGACY_LANDMARK_NAMES = {"Femur midpoint 30%": "Femur midpoint 33%", "femur neck": "femoral neck base"}
 
 
 def current_landmark_name(name):

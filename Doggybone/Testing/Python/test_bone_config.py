@@ -65,7 +65,7 @@ class BoneConfigTest(unittest.TestCase):
         self.assertEqual(TIBIA.ml_landmarks, ("condylus medialis tibiae", "condylus lateralis tibiae"))
         self.assertEqual(FEMUR.shaft_axis_landmarks, ("Femur midpoint 33%", "Femur midpoint 50%"))
         self.assertEqual(TIBIA.shaft_axis_landmarks, ("proximal tibia midpoint", "distal tibia midpoint"))
-        self.assertEqual(FEMUR.proximal_fallback_landmarks, ("femur head", "femur neck", "Femur midpoint 33%"))
+        self.assertEqual(FEMUR.proximal_fallback_landmarks, ("femur head", "femoral neck base", "Femur midpoint 33%"))
         self.assertEqual(TIBIA.proximal_fallback_landmarks,
                          ("intercondylar eminence", "proximal tibia midpoint", "condylus medialis tibiae"))
         self.assertEqual((FEMUR.reference_end, TIBIA.reference_end), ("distal", "proximal"))
