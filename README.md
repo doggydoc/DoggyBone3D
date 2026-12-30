@@ -36,6 +36,26 @@ Voigt; Copyright (c) 2026 Matthias Frank, Kleintierklinik Frank & Partner.
 - [3D Slicer](https://download.slicer.org/) 5.x (developed and tested with 5.12)
 - A CT scan of the canine hind limb (DICOM or any volume format Slicer reads)
 
+## CT / DICOM requirements
+
+DoggyBone3D has no DICOM importer of its own: load the CT with Slicer's DICOM module (or any volume
+format Slicer reads). Spacing, origin and orientation come from Slicer's reconstruction of the DICOM
+geometry, and the module works entirely in Slicer's world (RAS) coordinates in millimetres. No
+reorientation or resampling is needed before placing landmarks; anisotropic voxels are fine. The limb
+side is derived from the placed landmarks, not from the patient-position entry in the header (a wrong
+entry only rotates the limb, it never mirrors it). The original CT is never modified; *Export corrected
+CT* writes a new series in the same patient / study.
+
+Assumptions worth knowing:
+
+- The CT needs calibrated Hounsfield units, because segmentation and landmark snapping use a bone
+  threshold in HU. Standard CT DICOM with rescale slope / intercept is fine.
+- Thin slices give better bone surfaces and therefore a better guide fit. This matters more for the
+  patient-specific guides than for the angle measurements.
+- Gantry tilt or uneven slice spacing are handled by Slicer's DICOM loader, which shows a warning and
+  offers an acquisition transform. Accepting or hardening that transform is recommended before
+  segmenting.
+
 ## Installation
 
 1. Install [3D Slicer](https://download.slicer.org/).
